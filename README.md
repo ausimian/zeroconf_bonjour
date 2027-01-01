@@ -27,12 +27,14 @@ end
 
 ## Documentation
 
-- [Implementation Plan](PLAN.md) — Phased roadmap including the early macOS
-  `IPC_FLAGS_NOERRSD` spike and test-only C wire-format verification harness.
+- [Implementation Plan](https://github.com/ausimian/zeroconf_bonjour/blob/main/PLAN.md)
+  — Phased roadmap including the early macOS `IPC_FLAGS_NOERRSD` spike and
+  test-only C wire-format verification harness.
 - [Lynx Verification Plan](LYNX_PROOF_PLAN.md) — Acyclic layer boundaries and
   Lean 4 formal verification targets via Lynx.
-- [Contributor & Agent Instructions](AGENTS.md) — Workflow, commit attribution,
-  verification commands, and repository conventions.
+- [Contributor & Agent Instructions](https://github.com/ausimian/zeroconf_bonjour/blob/main/AGENTS.md)
+  — Workflow, commit attribution, verification commands, and repository
+  conventions.
 - [Core API Design](https://github.com/ausimian/zeroconf/blob/main/API_DESIGN.md)
   — Public `Zeroconf` API and `Zeroconf.Backend` contract.
 
