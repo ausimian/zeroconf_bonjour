@@ -51,6 +51,7 @@ defmodule Zeroconf.Bonjour do
   @default_register_timeout 4_000
   @default_reconfirm_timeout 4_000
   @default_resolve_timeout 5_000
+  @resolve_more_coming_grace_ms 100
   @default_ttl 120
   @zero_context <<0, 0, 0, 0, 0, 0, 0, 0>>
   @service_types_regtype "_services._dns-sd._udp"
@@ -273,7 +274,7 @@ defmodule Zeroconf.Bonjour do
     shared = Keyword.get(opts, :shared, false)
 
     params = %{
-      flags: record_scope_flag(shared),
+      flags: record_register_flags(record.name, shared),
       interface_index: record.interface_index,
       fullname: record.name,
       rr_type: rr_type_to_int(record.type),
@@ -424,18 +425,19 @@ defmodule Zeroconf.Bonjour do
 
     case ip_to_arpa(ip) do
       {:ok, arpa_name} ->
-        open_and_await_ptr(arpa_name, interface_index, deadline_for(timeout), state)
+        flags = reverse_query_flags(ip)
+        open_and_await_ptr(arpa_name, flags, interface_index, deadline_for(timeout), state)
 
       {:error, %Error{} = err} ->
         {:error, err, state}
     end
   end
 
-  defp open_and_await_ptr(arpa_name, interface_index, deadline, state) do
+  defp open_and_await_ptr(arpa_name, flags, interface_index, deadline, state) do
     req =
       {:query,
        %{
-         flags: 0,
+         flags: flags,
          interface_index: interface_index,
          name: arpa_name,
          rr_type: Frame.type_ptr(),
@@ -626,50 +628,74 @@ defmodule Zeroconf.Bonjour do
     end
   end
 
-  defp await_resolve_service(ref, instance, deadline, %__MODULE__{} = state) do
+  defp await_resolve_service(ref, instance, deadline, %__MODULE__{} = state, latest \\ nil) do
     server = state.server
     mon = state.server_mon
-    remaining = remaining_ms(deadline)
+    remaining = resolve_wait_ms(deadline, latest)
 
     receive do
       {:bonjour, ^ref, {:resolve_reply, reply}} ->
-        safe_cancel(server, ref)
-        flush_bonjour_ref(ref)
-
-        case Txt.decode(reply.txt_record) do
-          {:ok, txt} ->
-            service = %Service{
-              name: instance.name,
-              type: trim_trailing_dot(instance.type),
-              domain: trim_trailing_dot(instance.domain),
-              subtypes: [],
-              host: normalize_optional_host(reply.target),
-              port: reply.port,
-              txt: txt,
-              addresses: [],
-              interface_index: reply.interface_index
-            }
-
-            {:ok, service, state}
-
-          {:error, %Error{} = err} ->
-            {:error, err, state}
+        if more_coming?(reply.flags) do
+          await_resolve_service(ref, instance, deadline, state, reply)
+        else
+          finish_resolve_service(server, ref, instance, reply, state)
         end
 
-      {:bonjour, ^ref, {:error, reason}} ->
+      {:bonjour, ^ref, {:error, reason}} when is_nil(latest) or reason == :closed ->
         safe_cancel(server, ref)
         flush_bonjour_ref(ref)
         {:error, to_error(reason), state}
+
+      {:bonjour, ^ref, {:error, _reason}} ->
+        finish_resolve_service(server, ref, instance, latest, state)
 
       {:DOWN, ^mon, :process, ^server, reason} = down_msg ->
         send(self(), down_msg)
         {:error, Error.new(:disconnected, reason), state}
     after
       remaining ->
-        safe_cancel(server, ref)
-        flush_bonjour_ref(ref)
-        {:error, Error.new(:timeout, :resolve_service), state}
+        case latest do
+          nil ->
+            safe_cancel(server, ref)
+            flush_bonjour_ref(ref)
+            {:error, Error.new(:timeout, :resolve_service), state}
+
+          reply ->
+            finish_resolve_service(server, ref, instance, reply, state)
+        end
     end
+  end
+
+  defp finish_resolve_service(server, ref, instance, reply, state) do
+    safe_cancel(server, ref)
+    flush_bonjour_ref(ref)
+
+    case Txt.decode(reply.txt_record) do
+      {:ok, txt} ->
+        service = %Service{
+          name: instance.name,
+          type: trim_trailing_dot(instance.type),
+          domain: trim_trailing_dot(instance.domain),
+          subtypes: [],
+          host: normalize_optional_host(reply.target),
+          port: reply.port,
+          txt: txt,
+          addresses: [],
+          interface_index: reply.interface_index
+        }
+
+        {:ok, service, state}
+
+      {:error, %Error{} = err} ->
+        {:error, err, state}
+    end
+  end
+
+  defp resolve_wait_ms(deadline, nil), do: remaining_ms(deadline)
+  defp resolve_wait_ms(:infinity, _latest), do: @resolve_more_coming_grace_ms
+
+  defp resolve_wait_ms(deadline, _latest) do
+    min(remaining_ms(deadline), @resolve_more_coming_grace_ms)
   end
 
   defp await_resolve_address(ref, deadline, %__MODULE__{} = state) do
@@ -930,6 +956,18 @@ defmodule Zeroconf.Bonjour do
     end
   end
 
+  # Per RFC 6762 Section 3, loopback (`127.0.0.0/8`, `::1`) and link-local
+  # (`169.254.0.0/16`, `fe80::/10`) reverse zones are already resolved locally
+  # or over mDNS by `mDNSResponder` with `flags = 0` (and `fe80::1` on `lo0`
+  # requires `flags = 0`). Non-link-local addresses such as RFC 1918 LAN IPs
+  # (`192.168.x.x`, `10.x.x.x`, `172.16-31.x.x`) route to unicast DNS unless
+  # `kDNSServiceFlagsForceMulticast` (`0x400`) is set.
+  defp reverse_query_flags({127, _, _, _}), do: 0
+  defp reverse_query_flags({169, 254, _, _}), do: 0
+  defp reverse_query_flags({0, 0, 0, 0, 0, 0, 0, 1}), do: 0
+  defp reverse_query_flags({h1, _, _, _, _, _, _, _}) when h1 in 0xFE80..0xFEBF, do: 0
+  defp reverse_query_flags(_ip), do: Frame.flag_force_multicast()
+
   defp ip_to_arpa({a, b, c, d})
        when a in 0..255 and b in 0..255 and c in 0..255 and d in 0..255 do
     {:ok, "#{d}.#{c}.#{b}.#{a}.in-addr.arpa."}
@@ -986,6 +1024,40 @@ defmodule Zeroconf.Bonjour do
 
   defp record_scope_flag(true), do: Frame.flag_shared()
   defp record_scope_flag(false), do: Frame.flag_unique()
+
+  # Mirror `reverse_query_flags/1`: non-loopback, non-link-local `.in-addr.arpa`
+  # and `.ip6.arpa` records require `kDNSServiceFlagsForceMulticast` so
+  # `mDNSResponder` publishes them over mDNS instead of attempting unicast DDNS.
+  defp record_register_flags(fullname, shared) do
+    base = record_scope_flag(shared)
+
+    if non_link_local_reverse_zone?(fullname) do
+      bor(base, Frame.flag_force_multicast())
+    else
+      base
+    end
+  end
+
+  defp non_link_local_reverse_zone?(name) when is_binary(name) do
+    normalized = name |> trim_trailing_dot() |> String.downcase()
+
+    cond do
+      String.ends_with?(normalized, ".in-addr.arpa") ->
+        not (String.ends_with?(normalized, ".127.in-addr.arpa") or
+               String.ends_with?(normalized, ".254.169.in-addr.arpa"))
+
+      String.ends_with?(normalized, ".ip6.arpa") ->
+        not (normalized ==
+               "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa" or
+               String.ends_with?(normalized, ".8.e.f.ip6.arpa") or
+               String.ends_with?(normalized, ".9.e.f.ip6.arpa") or
+               String.ends_with?(normalized, ".a.e.f.ip6.arpa") or
+               String.ends_with?(normalized, ".b.e.f.ip6.arpa"))
+
+      true ->
+        false
+    end
+  end
 
   defp family_to_protocol(:inet), do: Frame.protocol_ipv4()
   defp family_to_protocol(:inet6), do: Frame.protocol_ipv6()

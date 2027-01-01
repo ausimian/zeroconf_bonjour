@@ -100,10 +100,14 @@ defmodule ZeroconfBonjour.MixProject do
           Zeroconf.Bonjour.Server
         ],
         "State Machines": [
-          Zeroconf.Bonjour.Machine
+          Zeroconf.Bonjour.Machine,
+          Zeroconf.Bonjour.Machine.Mux
         ],
         "Wire Framing": [
-          Zeroconf.Bonjour.Wire
+          Zeroconf.Bonjour.Wire,
+          Zeroconf.Bonjour.Wire.Header,
+          Zeroconf.Bonjour.Wire.Frame,
+          Zeroconf.Bonjour.Wire.Deframer
         ]
       ]
     ]

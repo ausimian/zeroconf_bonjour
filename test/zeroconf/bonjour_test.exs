@@ -286,6 +286,46 @@ defmodule Zeroconf.BonjourTest do
       :ok = FakeTransport.peer_send(transport, 1, ack)
       assert {:ok, _ref} = Task.await(task, 2_000)
     end
+
+    test "register_record sets ForceMulticast on non-link-local reverse arpa zones" do
+      {zc, transport} = start_zeroconf_bonjour()
+      ptr_rdata = <<4, "host", 5, "local", 0>>
+
+      cases = [
+        {"42.2.0.192.in-addr.arpa", true},
+        {"42.1.254.169.in-addr.arpa", false},
+        {"1.0.0.127.in-addr.arpa", false},
+        {"1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa", true},
+        {"1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.e.f.ip6.arpa", false},
+        {"custom.local", false}
+      ]
+
+      owner = self()
+
+      for {name, expect_force_multicast?} <- cases do
+        record = %Record{name: name, type: :ptr, rdata: ptr_rdata, ttl: 120}
+
+        task =
+          Task.async(fn -> Zeroconf.register_record(zc, record, shared: true, owner: owner) end)
+
+        {:ok, wire} = FakeTransport.peer_recv(transport, 1)
+        {:ok, %Header{op: 2, client_context: ctx}, {:reg_record, req}} = Frame.decode_frame(wire)
+
+        assert Bitwise.band(req.flags, Frame.flag_shared()) != 0
+        has_force_multicast? = Bitwise.band(req.flags, Frame.flag_force_multicast()) != 0
+
+        assert has_force_multicast? == expect_force_multicast?,
+               "expected ForceMulticast=#{expect_force_multicast?} for #{name}, got flags=#{req.flags}"
+
+        {:ok, ack} =
+          Frame.encode_reply({:reg_record_reply, %{flags: 0, interface_index: 0, error: 0}}, ctx)
+
+        :ok = FakeTransport.peer_send(transport, 1, ack)
+        assert {:ok, ref} = Task.await(task, 2_000)
+        assert :ok = Zeroconf.cancel(zc, ref)
+        {:ok, _remove_wire} = FakeTransport.peer_recv(transport, 1)
+      end
+    end
   end
 
   describe "browsing & watching" do
@@ -528,6 +568,176 @@ defmodule Zeroconf.BonjourTest do
                Frame.decode_frame(cancel_ai)
     end
 
+    test "resolve_service drains MoreComing resolve_reply bursts and returns the latest TXT" do
+      {zc, transport} = start_zeroconf_bonjour()
+      inst = %Instance{name: "Printer", type: "_ipp._tcp", domain: "local", interface_index: 4}
+
+      resolve_task = Task.async(fn -> Zeroconf.resolve_service(zc, inst, timeout: 2_000) end)
+
+      {:ok, res_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 7, client_context: res_ctx}, {:resolve, _}} = Frame.decode_frame(res_wire)
+
+      {:ok, stale_reply} =
+        Frame.encode_reply(
+          {:resolve_reply,
+           %{
+             flags: Frame.flag_more_coming(),
+             interface_index: 4,
+             error: 0,
+             fullname: "Printer._ipp._tcp.local.",
+             target: "printer.local.",
+             port: 631,
+             txt_record: <<5, "ver=1">>
+           }},
+          res_ctx
+        )
+
+      {:ok, fresh_reply} =
+        Frame.encode_reply(
+          {:resolve_reply,
+           %{
+             flags: 0,
+             interface_index: 4,
+             error: 0,
+             fullname: "Printer._ipp._tcp.local.",
+             target: "printer.local.",
+             port: 631,
+             txt_record: <<5, "ver=2">>
+           }},
+          res_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, stale_reply <> fresh_reply)
+      assert {:ok, %Service{txt: [{"ver", "2"}], port: 631}} = Task.await(resolve_task, 2_000)
+
+      {:ok, cancel_res} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^res_ctx}, :cancel} =
+               Frame.decode_frame(cancel_res)
+    end
+
+    test "resolve_service finishes via the 100ms MoreComing grace timeout when no follow-up arrives" do
+      {zc, transport} = start_zeroconf_bonjour()
+      inst = %Instance{name: "Printer", type: "_ipp._tcp", domain: "local", interface_index: 4}
+
+      started_ms = System.monotonic_time(:millisecond)
+      resolve_task = Task.async(fn -> Zeroconf.resolve_service(zc, inst, timeout: 2_000) end)
+
+      {:ok, res_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 7, client_context: res_ctx}, {:resolve, _}} = Frame.decode_frame(res_wire)
+
+      {:ok, only_reply} =
+        Frame.encode_reply(
+          {:resolve_reply,
+           %{
+             flags: Frame.flag_more_coming(),
+             interface_index: 4,
+             error: 0,
+             fullname: "Printer._ipp._tcp.local.",
+             target: "printer.local.",
+             port: 631,
+             txt_record: <<5, "ver=1">>
+           }},
+          res_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, only_reply)
+
+      assert {:ok, %Service{txt: [{"ver", "1"}], port: 631, interface_index: 4}} =
+               Task.await(resolve_task, 2_000)
+
+      elapsed_ms = System.monotonic_time(:millisecond) - started_ms
+      assert elapsed_ms < 1_000
+
+      {:ok, cancel_res} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^res_ctx}, :cancel} =
+               Frame.decode_frame(cancel_res)
+    end
+
+    test "resolve_service preserves a buffered MoreComing reply when a later frame carries a non-disconnect error" do
+      {zc, transport} = start_zeroconf_bonjour()
+      inst = %Instance{name: "Printer", type: "_ipp._tcp", domain: "local", interface_index: 0}
+
+      resolve_task = Task.async(fn -> Zeroconf.resolve_service(zc, inst, timeout: 2_000) end)
+
+      {:ok, res_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 7, client_context: res_ctx}, {:resolve, _}} = Frame.decode_frame(res_wire)
+
+      {:ok, valid_reply} =
+        Frame.encode_reply(
+          {:resolve_reply,
+           %{
+             flags: Frame.flag_more_coming(),
+             interface_index: 4,
+             error: 0,
+             fullname: "Printer._ipp._tcp.local.",
+             target: "printer.local.",
+             port: 631,
+             txt_record: <<5, "ver=1">>
+           }},
+          res_ctx
+        )
+
+      {:ok, err_reply} =
+        Frame.encode_reply(
+          {:resolve_reply,
+           %{
+             flags: 0,
+             interface_index: 5,
+             error: Frame.err_no_such_record(),
+             fullname: "Printer._ipp._tcp.local.",
+             target: "",
+             port: 0,
+             txt_record: <<>>
+           }},
+          res_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, valid_reply <> err_reply)
+
+      assert {:ok, %Service{txt: [{"ver", "1"}], port: 631, interface_index: 4}} =
+               Task.await(resolve_task, 2_000)
+
+      {:ok, cancel_res} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^res_ctx}, :cancel} =
+               Frame.decode_frame(cancel_res)
+    end
+
+    @tag capture_log: true
+    test "resolve_service returns :disconnected on daemon EOF even after buffering a MoreComing reply" do
+      Process.flag(:trap_exit, true)
+      {zc, transport} = start_zeroconf_bonjour()
+      inst = %Instance{name: "Printer", type: "_ipp._tcp", domain: "local", interface_index: 4}
+
+      resolve_task = Task.async(fn -> Zeroconf.resolve_service(zc, inst, timeout: 2_000) end)
+
+      {:ok, res_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 7, client_context: res_ctx}, {:resolve, _}} = Frame.decode_frame(res_wire)
+
+      {:ok, valid_reply} =
+        Frame.encode_reply(
+          {:resolve_reply,
+           %{
+             flags: Frame.flag_more_coming(),
+             interface_index: 4,
+             error: 0,
+             fullname: "Printer._ipp._tcp.local.",
+             target: "printer.local.",
+             port: 631,
+             txt_record: <<5, "ver=1">>
+           }},
+          res_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, valid_reply)
+      :ok = FakeTransport.peer_close(transport, 1)
+
+      assert {:error, %Error{reason: :disconnected, detail: :closed}} =
+               Task.await(resolve_task, 2_000)
+    end
+
     test "query_record streams deduplicated records and cancels on halt" do
       {zc, transport} = start_zeroconf_bonjour()
 
@@ -589,6 +799,7 @@ defmodule Zeroconf.BonjourTest do
       assert q4.name == "50.1.168.192.in-addr.arpa."
       assert q4.rr_type == 12
       assert q4.rr_class == 1
+      assert Bitwise.band(q4.flags, Frame.flag_force_multicast()) != 0
 
       # Ignore non-Add reply first, then deliver Add PTR reply.
       {:ok, rem_ptr} =
@@ -639,6 +850,8 @@ defmodule Zeroconf.BonjourTest do
       assert q6.name ==
                "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.e.f.ip6.arpa."
 
+      assert Bitwise.band(q6.flags, Frame.flag_force_multicast()) == 0
+
       {:ok, add_ptr6} =
         Frame.encode_reply(
           {:query_reply,
@@ -658,6 +871,59 @@ defmodule Zeroconf.BonjourTest do
       :ok = FakeTransport.peer_send(transport, 1, add_ptr6)
       assert {:ok, "ipv6h.local"} = Task.await(v6_task, 2_000)
       {:ok, _cancel6} = FakeTransport.peer_recv(transport, 1)
+    end
+
+    test "resolve_address sets ForceMulticast only outside loopback and link-local CIDR boundaries" do
+      {zc, transport} = start_zeroconf_bonjour()
+
+      cases = [
+        {{127, 0, 0, 1}, false},
+        {{127, 255, 255, 254}, false},
+        {{169, 254, 1, 2}, false},
+        {{169, 253, 1, 2}, true},
+        {{192, 0, 2, 42}, true},
+        {{0, 0, 0, 0, 0, 0, 0, 1}, false},
+        {{0xFE80, 0, 0, 0, 0, 0, 0, 1}, false},
+        {{0xFEBF, 0xFFFF, 0, 0, 0, 0, 0, 1}, false},
+        {{0xFEC0, 0, 0, 0, 0, 0, 0, 1}, true},
+        {{0x2001, 0x0DB8, 0, 0, 0, 0, 0, 1}, true}
+      ]
+
+      for {ip, expect_force_multicast?} <- cases do
+        task = Task.async(fn -> Zeroconf.resolve_address(zc, ip, timeout: 2_000) end)
+
+        {:ok, wire} = FakeTransport.peer_recv(transport, 1)
+        {:ok, %Header{op: 8, client_context: ctx}, {:query, q}} = Frame.decode_frame(wire)
+
+        has_force_multicast? = Bitwise.band(q.flags, Frame.flag_force_multicast()) != 0
+
+        assert has_force_multicast? == expect_force_multicast?,
+               "expected ForceMulticast=#{expect_force_multicast?} for #{inspect(ip)}, got flags=#{q.flags}"
+
+        {:ok, add_ptr} =
+          Frame.encode_reply(
+            {:query_reply,
+             %{
+               flags: Frame.flag_add(),
+               interface_index: 4,
+               error: 0,
+               name: q.name,
+               rr_type: 12,
+               rr_class: 1,
+               rdata: <<4, "host", 5, "local", 0>>,
+               ttl: 120
+             }},
+            ctx
+          )
+
+        :ok = FakeTransport.peer_send(transport, 1, add_ptr)
+        assert {:ok, "host.local"} = Task.await(task, 2_000)
+
+        {:ok, cancel_wire} = FakeTransport.peer_recv(transport, 1)
+
+        assert {:ok, %Header{op: 63, client_context: ^ctx}, :cancel} =
+                 Frame.decode_frame(cancel_wire)
+      end
     end
 
     test "reconfirm_record uses one-shot socket with 4-byte sync ack" do

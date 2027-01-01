@@ -108,13 +108,13 @@ directly over `/var/run/mDNSResponder` using Erlang's `:socket`.
 
 ---
 
-## Phase 4 — Live macOS Integration Tests & CI
+## Phase 4 — Live macOS Integration Tests & CI (Complete)
 
-- Integration tests tagged `:bonjour` running against live `mDNSResponder` on
-  macOS (registering services, TXT updates, `.local` host aliases, collision vs
-  `auto_rename: true`, browsing, resolving to `:inet.ip_address()` tuples,
-  reverse lookup, and `reconfirm_record`).
-- GitHub Actions workflow: `mix precommit` (including the C wire-format tests)
-  on Ubuntu and macOS, `dialyzer` + `docs --warnings-as-errors`, live
-  `mDNSResponder` integration tests on `macos-latest`, and `mix test.laws` in
-  `MIX_ENV=laws` on `ubuntu-22.04`.
+- [x] Integration tests tagged `:bonjour` running against live `mDNSResponder` on
+      macOS (registering services, TXT updates, `.local` host aliases, collision vs
+      `auto_rename: true`, browsing, resolving to `:inet.ip_address()` tuples,
+      reverse lookup, and `reconfirm_record`).
+- [x] GitHub Actions workflow: `mix precommit` (including the C wire-format tests)
+      on Ubuntu and macOS, `dialyzer` + `docs --warnings-as-errors`, live
+      `mDNSResponder` integration tests on `macos-latest`, and `mix test.laws` in
+      `MIX_ENV=laws` on `ubuntu-22.04`.
