@@ -850,7 +850,8 @@ defmodule Zeroconf.Bonjour.ServerLawServiceChildUpdatesClient do
     {:ok, child_ref} = Server.add_record(server, svc_ref, @child_params, [], :infinity)
     {:ok, _add_wire} = ServerLawTransport.peer_recv(transport)
 
-    # Two consecutive child updates preserve both errors in strict arrival order on child_ref.
+    # Two consecutive child updates after add_record transition to :ambiguous and deliver both
+    # errors in strict arrival order on svc_ref (same owner) without removing child_ref.
     :ok = Server.update_record(server, child_ref, @upd1, :infinity)
     :ok = Server.update_record(server, child_ref, @upd2, :infinity)
 
@@ -870,20 +871,26 @@ defmodule Zeroconf.Bonjour.ServerLawServiceChildUpdatesClient do
 
     first =
       receive do
-        {:bonjour, ^child_ref, {:error, reason}} -> reason
+        {:bonjour, ^svc_ref, {:error, reason}} -> reason
       end
 
     second =
       receive do
-        {:bonjour, ^child_ref, {:error, reason}} -> reason
+        {:bonjour, ^svc_ref, {:error, reason}} -> reason
       end
 
-    # Cancel child, inject late error on svc_ctx; FIFO barrier ensures child_ref receives nothing.
+    # Cancel child, inject late error on svc_ctx; FIFO barrier ensures child_ref receives nothing
+    # while svc_ref (same owner) observes the late service-context error.
     :ok = Server.cancel(server, child_ref, :infinity)
     :ok = ServerLawTransport.peer_send(transport, e2)
     :ok = Server.cancel(server, :fifo_barrier, :infinity)
 
-    late_ok =
+    late_svc =
+      receive do
+        {:bonjour, ^svc_ref, {:error, reason}} -> reason
+      end
+
+    late_child_ok =
       receive do
         {:bonjour, ^child_ref, _late} -> false
       after
@@ -894,7 +901,10 @@ defmodule Zeroconf.Bonjour.ServerLawServiceChildUpdatesClient do
     :ok = Server.stop(server, :infinity)
 
     outcome =
-      if first === :no_memory and second === :bad_param and late_ok, do: :ok, else: :failed
+      if first === :no_memory and second === :bad_param and late_svc === :bad_param and
+           late_child_ok,
+         do: :ok,
+         else: :failed
 
     {:stop, :normal, %{state | outcome: outcome}}
   end

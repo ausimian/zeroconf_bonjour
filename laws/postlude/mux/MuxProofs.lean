@@ -1672,7 +1672,7 @@ theorem service_mutation_error_and_child_cancel_safety (err_code : Lynx.Term)
       (.atom "context", sc), (.atom "reg_index", .atom "nil"),
       (.atom "children", .nil),
       (.atom "registered?", .atom "true"),
-      (.atom "last_mutation", .tuple #[.atom "remove_record", .atom "c2"]),
+      (.atom "last_mutation", .atom "ambiguous"),
       (.atom "update_context", .atom "nil")]
   let op_b : Lynx.Term :=
     .map [(.atom "ref", .atom "c2"), (.atom "kind", .atom "browse"),

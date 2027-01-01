@@ -13,12 +13,13 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
     - a stable per-record `update_context` for standalone `reg_record` updates
       so delayed or reordered asynchronous update errors remain observable with
       O(1) bookkeeping per active updated record; and
-    - bounded consecutive single-target child-update attribution (up to 64) for
-      service-attached `add_record` updates sharing the parent service's
-      `client_context`, transitioning permanently to `:ambiguous` whenever
-      mutations on distinct targets on the same service interleave so delayed
-      errors route to the parent service reference and never misattribute to or
-      destructively roll back another child record.
+    - exact-count single-target mutation tracking (capped at 64) for
+      service-attached mutations sharing the parent service's `client_context`,
+      transitioning permanently to `:ambiguous` whenever a non-clean mutation
+      target change, child update after `add_record`, child removal, or count
+      overflow (> 64) occurs, so `last_mutation` only returns to `nil` when
+      zero unconfirmed mutations remain and ambiguous errors always route to
+      the parent service reference without removing any child record.
   - Local uniqueness enforcement across active `Unique` / `KnownUnique`
     `reg_record_request` registrations sharing a connection (working around
     `mDNSResponder` assigning `rr->RRSet = (uintptr_t)request->sd`).
@@ -35,7 +36,7 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
   @zero_context <<0, 0, 0, 0, 0, 0, 0, 0>>
   @max_u64 0xFFFF_FFFF_FFFF_FFFF
   @txt_record_index Header.txt_record_index()
-  @max_service_child_update_count 64
+  @max_service_mutation_count 64
 
   @type phase :: :idle | :connecting | :reconfirming | :connected | :closed
 
@@ -53,8 +54,7 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
   @type service_mutation ::
           {:add_record, term(), non_neg_integer()}
           | {:update_record, term(), pos_integer()}
-          | {:update_service_txt, term()}
-          | {:remove_record, term()}
+          | {:update_txt, pos_integer()}
           | :ambiguous
           | nil
 
@@ -560,9 +560,14 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
           {:ok, frame} ->
             next_mutation =
               case service_op.last_mutation do
-                nil -> {:update_service_txt, service_ref}
-                {:update_service_txt, ^service_ref} -> {:update_service_txt, service_ref}
-                _other -> :ambiguous
+                nil ->
+                  {:update_txt, 1}
+
+                {:update_txt, count} when count < @max_service_mutation_count ->
+                  {:update_txt, count + 1}
+
+                _other ->
+                  :ambiguous
               end
 
             updated_op = %{service_op | last_mutation: next_mutation}
@@ -739,21 +744,16 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
 
   defp record_service_child_update(operations, owner_ctx, rec_ref) do
     case Map.fetch(operations, owner_ctx) do
-      {:ok, %{last_mutation: {:update_record, ^rec_ref, count}} = op} ->
-        next_count =
-          if count < @max_service_child_update_count, do: count + 1, else: count
-
-        Map.put(
-          operations,
-          owner_ctx,
-          %{op | last_mutation: {:update_record, rec_ref, next_count}}
-        )
-
       {:ok, %{last_mutation: nil} = op} ->
         Map.put(operations, owner_ctx, %{op | last_mutation: {:update_record, rec_ref, 1}})
 
-      {:ok, %{last_mutation: {:add_record, ^rec_ref, _reg_index}} = op} ->
-        Map.put(operations, owner_ctx, %{op | last_mutation: {:update_record, rec_ref, 1}})
+      {:ok, %{last_mutation: {:update_record, ^rec_ref, count}} = op}
+      when count < @max_service_mutation_count ->
+        Map.put(
+          operations,
+          owner_ctx,
+          %{op | last_mutation: {:update_record, rec_ref, count + 1}}
+        )
 
       {:ok, op} ->
         Map.put(operations, owner_ctx, %{op | last_mutation: :ambiguous})
@@ -763,21 +763,13 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
     end
   end
 
-  defp remove_child_from_service(operations, owner_ctx, reg_index, ref) do
+  defp remove_child_from_service(operations, owner_ctx, reg_index, _ref) do
     case Map.fetch(operations, owner_ctx) do
-      {:ok, %{children: children, last_mutation: prev} = op} ->
-        next_mutation =
-          case prev do
-            nil -> {:remove_record, ref}
-            {:add_record, ^ref, _idx} -> {:remove_record, ref}
-            {:remove_record, ^ref} -> {:remove_record, ref}
-            _other -> :ambiguous
-          end
-
+      {:ok, %{children: children} = op} ->
         updated = %{
           op
           | children: delete_child(children, reg_index),
-            last_mutation: next_mutation
+            last_mutation: :ambiguous
         }
 
         Map.put(operations, owner_ctx, updated)
@@ -923,15 +915,15 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
         next = %{mux | operations: Map.put(mux.operations, service_ctx, updated_op)}
         {next, [{:deliver, rec_ref, {:error, reason}}]}
 
-      {:update_service_txt, target_ref} ->
-        updated_op = %{op | last_mutation: nil}
+      {:update_txt, count} when count > 1 ->
+        updated_op = %{op | last_mutation: {:update_txt, count - 1}}
         next = %{mux | operations: Map.put(mux.operations, service_ctx, updated_op)}
-        {next, [{:deliver, target_ref, {:error, reason}}]}
+        {next, [{:deliver, op.ref, {:error, reason}}]}
 
-      {:remove_record, target_ref} ->
+      {:update_txt, _count} ->
         updated_op = %{op | last_mutation: nil}
         next = %{mux | operations: Map.put(mux.operations, service_ctx, updated_op)}
-        {next, [{:deliver, target_ref, {:error, reason}}]}
+        {next, [{:deliver, op.ref, {:error, reason}}]}
 
       :ambiguous ->
         {mux, [{:deliver, op.ref, {:error, reason}}]}

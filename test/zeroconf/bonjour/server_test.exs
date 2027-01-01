@@ -663,7 +663,8 @@ defmodule Zeroconf.Bonjour.ServerTest do
       assert {:ok, %Header{op: 10, client_context: ^svc_ctx, reg_index: child_idx},
               {:add_record, _}} = Frame.decode_frame(add_wire)
 
-      # Two consecutive child updates preserve both errors in arrival order on child_ref (owned by owner_a).
+      # Two consecutive child updates after add_record transition to :ambiguous and deliver both
+      # errors in strict arrival order on svc_ref (still owned by owner_a, never owner_b).
       assert :ok =
                Server.update_record(server, child_ref, %{flags: 0, rdata: <<1, "y">>, ttl: 60})
 
@@ -693,8 +694,8 @@ defmodule Zeroconf.Bonjour.ServerTest do
 
       :ok = FakeTransport.peer_send(transport, 1, e_mem <> e_param)
 
-      assert_receive {:forwarded, :owner_a, {:bonjour, ^child_ref, {:error, first_err}}}
-      assert_receive {:forwarded, :owner_a, {:bonjour, ^child_ref, {:error, second_err}}}
+      assert_receive {:forwarded, :owner_a, {:bonjour, ^svc_ref, {:error, first_err}}}
+      assert_receive {:forwarded, :owner_a, {:bonjour, ^svc_ref, {:error, second_err}}}
       assert [first_err, second_err] == [:no_memory, :bad_param]
 
       # Interleaved service TXT update + child update + child cancel never leak to owner_b.
@@ -819,6 +820,125 @@ defmodule Zeroconf.Bonjour.ServerTest do
       refute_receive {:bonjour, ^child_a, _}, 50
 
       assert :ok = Server.cancel(server, svc_ref)
+    end
+
+    test "delayed errors after TXT bursts, add+update, and >64 child updates never roll back a new child" do
+      start_registered_service = fn name ->
+        {server, transport} = start_connected_server()
+
+        svc_req =
+          {:reg_service,
+           %{
+             flags: Frame.flag_no_auto_rename(),
+             interface_index: 0,
+             name: name,
+             regtype: "_http._tcp",
+             domain: "local",
+             host: "",
+             port: 4000,
+             txt_record: <<>>
+           }}
+
+        {:ok, svc_ref} = Server.open(server, svc_req)
+        {:ok, svc_wire} = FakeTransport.peer_recv(transport, 1)
+        {:ok, %Header{op: 5, client_context: svc_ctx}, _} = Frame.decode_frame(svc_wire)
+
+        {:ok, svc_reply} =
+          Frame.encode_reply(
+            {:reg_service_reply,
+             %{
+               flags: 2,
+               interface_index: 0,
+               error: 0,
+               name: name,
+               regtype: "_http._tcp.",
+               domain: "local."
+             }},
+            svc_ctx
+          )
+
+        :ok = FakeTransport.peer_send(transport, 1, svc_reply)
+        assert_receive {:bonjour, ^svc_ref, {:reg_service_reply, _}}
+
+        {:ok, err_frame} =
+          Frame.encode_reply(
+            {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}},
+            svc_ctx
+          )
+
+        {server, transport, svc_ref, err_frame}
+      end
+
+      child_params = %{flags: 0, rr_type: 16, rdata: <<1, "b">>, ttl: 60}
+
+      # 1. update_service_txt x2 -> 1 error -> add_record(B) -> 2nd error => B stays valid & updatable.
+      {s1, t1, svc1, e1} = start_registered_service.("TxtBurst")
+      assert :ok = Server.update_service_txt(s1, svc1, <<1, "1">>, 0)
+      assert :ok = Server.update_service_txt(s1, svc1, <<1, "2">>, 0)
+      {:ok, _} = FakeTransport.peer_recv(t1, 1)
+      {:ok, _} = FakeTransport.peer_recv(t1, 1)
+
+      :ok = FakeTransport.peer_send(t1, 1, e1)
+      assert_receive {:bonjour, ^svc1, {:error, :bad_param}}
+
+      {:ok, b1} = Server.add_record(s1, svc1, child_params)
+      {:ok, _} = FakeTransport.peer_recv(t1, 1)
+
+      :ok = FakeTransport.peer_send(t1, 1, e1)
+      assert_receive {:bonjour, ^svc1, {:error, :bad_param}}
+      refute_receive {:bonjour, ^b1, _}, 50
+
+      assert :ok = Server.update_record(s1, b1, %{flags: 0, rdata: <<1, "x">>, ttl: 60})
+      {:ok, _} = FakeTransport.peer_recv(t1, 1)
+      assert :ok = Server.stop(s1)
+
+      # 2. add_record(A) -> update_record(A) -> 1 error -> add_record(B) -> 2nd error => B stays valid & updatable.
+      {s2, t2, svc2, e2} = start_registered_service.("AddUpd")
+      {:ok, a2} = Server.add_record(s2, svc2, child_params)
+      {:ok, _} = FakeTransport.peer_recv(t2, 1)
+
+      assert :ok = Server.update_record(s2, a2, %{flags: 0, rdata: <<1, "a">>, ttl: 60})
+      {:ok, _} = FakeTransport.peer_recv(t2, 1)
+
+      :ok = FakeTransport.peer_send(t2, 1, e2)
+      assert_receive {:bonjour, ^svc2, {:error, :bad_param}}
+
+      {:ok, b2} = Server.add_record(s2, svc2, child_params)
+      {:ok, _} = FakeTransport.peer_recv(t2, 1)
+
+      :ok = FakeTransport.peer_send(t2, 1, e2)
+      assert_receive {:bonjour, ^svc2, {:error, :bad_param}}
+      refute_receive {:bonjour, ^b2, _}, 50
+
+      assert :ok = Server.update_record(s2, b2, %{flags: 0, rdata: <<1, "y">>, ttl: 60})
+      {:ok, _} = FakeTransport.peer_recv(t2, 1)
+      assert :ok = Server.stop(s2)
+
+      # 3. update_record(A) x65 -> 64 errors -> add_record(B) -> 65th error => B stays valid & updatable.
+      {s3, t3, svc3, e3} = start_registered_service.("Upd65")
+      {:ok, a3} = Server.add_record(s3, svc3, child_params)
+      {:ok, _} = FakeTransport.peer_recv(t3, 1)
+
+      for i <- 1..65 do
+        assert :ok = Server.update_record(s3, a3, %{flags: 0, rdata: <<1, i>>, ttl: 60})
+        {:ok, _} = FakeTransport.peer_recv(t3, 1)
+      end
+
+      for _ <- 1..64 do
+        :ok = FakeTransport.peer_send(t3, 1, e3)
+        assert_receive {:bonjour, ^svc3, {:error, :bad_param}}
+      end
+
+      {:ok, b3} = Server.add_record(s3, svc3, child_params)
+      {:ok, _} = FakeTransport.peer_recv(t3, 1)
+
+      :ok = FakeTransport.peer_send(t3, 1, e3)
+      assert_receive {:bonjour, ^svc3, {:error, :bad_param}}
+      refute_receive {:bonjour, ^b3, _}, 50
+
+      assert :ok = Server.update_record(s3, b3, %{flags: 0, rdata: <<1, "z">>, ttl: 60})
+      {:ok, _} = FakeTransport.peer_recv(t3, 1)
+      assert :ok = Server.stop(s3)
     end
 
     test "filters non-A/AAAA and per-family NoSuchRecord addrinfo replies" do

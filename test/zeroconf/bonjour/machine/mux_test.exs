@@ -854,14 +854,14 @@ defmodule Zeroconf.Bonjour.Machine.MuxTest do
           {:add_record, :svc1, :child1, %{flags: 0, rr_type: 16, rdata: <<1, "a">>, ttl: 60}}
         )
 
-      # Two consecutive updates on :child1 preserve both async errors on :child1 in arrival order.
+      # Updating :child1 while add_record(:child1) is unconfirmed transitions permanently to :ambiguous.
       {m4, [{:send, _u1}]} =
         Mux.step(m3, {:update_record, :child1, %{flags: 0, rdata: <<1, "b">>, ttl: 60}})
 
       {m5, [{:send, _u2}]} =
         Mux.step(m4, {:update_record, :child1, %{flags: 0, rdata: <<1, "c">>, ttl: 90}})
 
-      assert m5.operations[svc_hdr.client_context].last_mutation == {:update_record, :child1, 2}
+      assert m5.operations[svc_hdr.client_context].last_mutation == :ambiguous
 
       {m6, e1_actions} =
         Mux.step(
@@ -870,8 +870,8 @@ defmodule Zeroconf.Bonjour.Machine.MuxTest do
            {:async_error, %{flags: 0, interface_index: 0, error: -65_539}}}
         )
 
-      assert e1_actions == [{:deliver, :child1, {:error, :no_memory}}]
-      assert m6.operations[svc_hdr.client_context].last_mutation == {:update_record, :child1, 1}
+      assert e1_actions == [{:deliver, :svc1, {:error, :no_memory}}]
+      assert m6.operations[svc_hdr.client_context].last_mutation == :ambiguous
 
       {m7, e2_actions} =
         Mux.step(
@@ -880,24 +880,12 @@ defmodule Zeroconf.Bonjour.Machine.MuxTest do
            {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}}}
         )
 
-      assert e2_actions == [{:deliver, :child1, {:error, :bad_param}}]
-      assert m7.operations[svc_hdr.client_context].last_mutation == nil
+      assert e2_actions == [{:deliver, :svc1, {:error, :bad_param}}]
+      assert m7.operations[svc_hdr.client_context].last_mutation == :ambiguous
 
-      # Consecutive silent child updates cap the attribution counter at 64.
-      m_capped =
-        Enum.reduce(1..80, m7, fn i, acc ->
-          {next, [{:send, _}]} =
-            Mux.step(acc, {:update_record, :child1, %{flags: 0, rdata: <<1, i>>, ttl: 60}})
-
-          next
-        end)
-
-      assert m_capped.operations[svc_hdr.client_context].last_mutation ==
-               {:update_record, :child1, 64}
-
-      # Interleaved service TXT update transitions to :ambiguous; errors route to :svc1 without killing it.
+      # Interleaved service TXT update keeps :ambiguous; errors route to :svc1 without killing it.
       {m8, [{:send, _txt_frame}]} =
-        Mux.step(m_capped, {:update_service_txt, :svc1, <<1, "t">>, 0})
+        Mux.step(m7, {:update_service_txt, :svc1, <<1, "t">>, 0})
 
       assert m8.operations[svc_hdr.client_context].last_mutation == :ambiguous
 
@@ -1041,6 +1029,184 @@ defmodule Zeroconf.Bonjour.Machine.MuxTest do
       assert err2 == [{:deliver, :svc1, {:error, :bad_param}}]
       assert Map.has_key?(m11.refs, :child_a)
       assert Map.has_key?(m11.refs, :child_b)
+    end
+
+    test "service last_mutation never resets prematurely to nil across TXT bursts, add+update, or >64 overflow" do
+      err_reply = {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}}
+      child_params = %{flags: 0, rr_type: 16, rdata: <<1, "b">>, ttl: 60}
+
+      open_registered_service = fn ->
+        m0 = connected_mux()
+
+        svc =
+          {:reg_service,
+           %{
+             flags: 0,
+             interface_index: 0,
+             name: "ExactCount",
+             regtype: "_http._tcp",
+             domain: "local",
+             host: "",
+             port: 4000,
+             txt_record: <<>>
+           }}
+
+        {m1, [{:send, svc_frame}]} = Mux.step(m0, {:open, :svc1, svc})
+        {:ok, svc_hdr, _} = Frame.decode_frame(svc_frame)
+
+        {m2, [{:deliver, :svc1, {:reg_service_reply, %{error: 0}}}]} =
+          Mux.step(
+            m1,
+            {:reply, %Header{op: 65, client_context: svc_hdr.client_context},
+             {:reg_service_reply,
+              %{
+                flags: 2,
+                interface_index: 0,
+                error: 0,
+                name: "ExactCount",
+                regtype: "_http._tcp.",
+                domain: "local."
+              }}}
+          )
+
+        {m2, svc_hdr.client_context}
+      end
+
+      # Case 1: update_service_txt x2 -> 1 error -> add_record(B) -> 2nd error => B stays valid & updatable.
+      {m0, sc1} = open_registered_service.()
+      err_hdr1 = %Header{op: 73, client_context: sc1, reg_index: 0}
+
+      {m1, [{:send, _}]} = Mux.step(m0, {:update_service_txt, :svc1, <<1, "1">>, 0})
+      {m2, [{:send, _}]} = Mux.step(m1, {:update_service_txt, :svc1, <<1, "2">>, 0})
+      assert m2.operations[sc1].last_mutation == {:update_txt, 2}
+
+      {m3, [{:deliver, :svc1, {:error, :bad_param}}]} =
+        Mux.step(m2, {:reply, err_hdr1, err_reply})
+
+      assert m3.operations[sc1].last_mutation == {:update_txt, 1}
+
+      {m4, [{:send, _}]} = Mux.step(m3, {:add_record, :svc1, :child_b, child_params})
+      assert m4.operations[sc1].last_mutation == :ambiguous
+
+      {m5, [{:deliver, :svc1, {:error, :bad_param}}]} =
+        Mux.step(m4, {:reply, err_hdr1, err_reply})
+
+      assert Map.has_key?(m5.refs, :child_b)
+
+      assert {_, [{:send, _}]} =
+               Mux.step(m5, {:update_record, :child_b, %{flags: 0, rdata: <<1, "x">>, ttl: 60}})
+
+      # Case 1b: update_service_txt x65 -> 64 errors -> add_record(B) -> 65th error => B stays valid.
+      {t0, sc1b} = open_registered_service.()
+      err_hdr1b = %Header{op: 73, client_context: sc1b, reg_index: 0}
+
+      t64 =
+        Enum.reduce(1..64, t0, fn i, acc ->
+          {next, [{:send, _}]} = Mux.step(acc, {:update_service_txt, :svc1, <<1, i>>, 0})
+          next
+        end)
+
+      assert t64.operations[sc1b].last_mutation == {:update_txt, 64}
+
+      {t65, [{:send, _}]} = Mux.step(t64, {:update_service_txt, :svc1, <<1, 65>>, 0})
+      assert t65.operations[sc1b].last_mutation == :ambiguous
+
+      t_after_64_errs =
+        Enum.reduce(1..64, t65, fn _, acc ->
+          {next, [{:deliver, :svc1, {:error, :bad_param}}]} =
+            Mux.step(acc, {:reply, err_hdr1b, err_reply})
+
+          next
+        end)
+
+      assert t_after_64_errs.operations[sc1b].last_mutation == :ambiguous
+
+      {t_b, [{:send, _}]} =
+        Mux.step(t_after_64_errs, {:add_record, :svc1, :child_b, child_params})
+
+      {t_after_65th, [{:deliver, :svc1, {:error, :bad_param}}]} =
+        Mux.step(t_b, {:reply, err_hdr1b, err_reply})
+
+      assert Map.has_key?(t_after_65th.refs, :child_b)
+
+      assert {_, [{:send, _}]} =
+               Mux.step(
+                 t_after_65th,
+                 {:update_record, :child_b, %{flags: 0, rdata: <<1, "x">>, ttl: 60}}
+               )
+
+      # Case 2: add_record(A) -> update_record(A) -> 1 error -> add_record(B) -> 2nd error => B stays valid.
+      {a0, sc2} = open_registered_service.()
+      err_hdr2 = %Header{op: 73, client_context: sc2, reg_index: 0}
+
+      {a1, [{:send, _}]} = Mux.step(a0, {:add_record, :svc1, :child_a, child_params})
+
+      {a2, [{:send, _}]} =
+        Mux.step(a1, {:update_record, :child_a, %{flags: 0, rdata: <<1, "a">>, ttl: 60}})
+
+      assert a2.operations[sc2].last_mutation == :ambiguous
+
+      {a3, [{:deliver, :svc1, {:error, :bad_param}}]} =
+        Mux.step(a2, {:reply, err_hdr2, err_reply})
+
+      {a4, [{:send, _}]} = Mux.step(a3, {:add_record, :svc1, :child_b, child_params})
+
+      {a5, [{:deliver, :svc1, {:error, :bad_param}}]} =
+        Mux.step(a4, {:reply, err_hdr2, err_reply})
+
+      assert Map.has_key?(a5.refs, :child_b)
+
+      assert {_, [{:send, _}]} =
+               Mux.step(a5, {:update_record, :child_b, %{flags: 0, rdata: <<1, "y">>, ttl: 60}})
+
+      # Case 3: update_record(A) x65 -> 64 errors -> add_record(B) -> 65th error => B stays valid.
+      # Test both from clean last_mutation: nil (exercising the exact 64 -> :ambiguous overflow)
+      # and from normal add_record(A) flow.
+      {u0, sc3} = open_registered_service.()
+      err_hdr3 = %Header{op: 73, client_context: sc3, reg_index: 0}
+      {u1, [{:send, _}]} = Mux.step(u0, {:add_record, :svc1, :child_a, child_params})
+
+      # Direct cap-64 overflow check starting from last_mutation: nil on an existing child_a.
+      u1_clean = %{u1 | operations: Map.update!(u1.operations, sc3, &%{&1 | last_mutation: nil})}
+
+      u64 =
+        Enum.reduce(1..64, u1_clean, fn i, acc ->
+          {next, [{:send, _}]} =
+            Mux.step(acc, {:update_record, :child_a, %{flags: 0, rdata: <<1, i>>, ttl: 60}})
+
+          next
+        end)
+
+      assert u64.operations[sc3].last_mutation == {:update_record, :child_a, 64}
+
+      {u65, [{:send, _}]} =
+        Mux.step(u64, {:update_record, :child_a, %{flags: 0, rdata: <<1, 65>>, ttl: 60}})
+
+      assert u65.operations[sc3].last_mutation == :ambiguous
+
+      u_after_64_errs =
+        Enum.reduce(1..64, u65, fn _, acc ->
+          {next, [{:deliver, :svc1, {:error, :bad_param}}]} =
+            Mux.step(acc, {:reply, err_hdr3, err_reply})
+
+          next
+        end)
+
+      assert u_after_64_errs.operations[sc3].last_mutation == :ambiguous
+
+      {u_b, [{:send, _}]} =
+        Mux.step(u_after_64_errs, {:add_record, :svc1, :child_b, child_params})
+
+      {u_after_65th, [{:deliver, :svc1, {:error, :bad_param}}]} =
+        Mux.step(u_b, {:reply, err_hdr3, err_reply})
+
+      assert Map.has_key?(u_after_65th.refs, :child_b)
+
+      assert {_, [{:send, _}]} =
+               Mux.step(
+                 u_after_65th,
+                 {:update_record, :child_b, %{flags: 0, rdata: <<1, "z">>, ttl: 60}}
+               )
     end
   end
 
