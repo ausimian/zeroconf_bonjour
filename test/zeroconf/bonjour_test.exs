@@ -1,14 +1,1100 @@
 defmodule Zeroconf.BonjourTest do
   use ExUnit.Case, async: true
 
-  alias Zeroconf.Bonjour.Test.LayerDependencies
+  alias Zeroconf.Bonjour.Test.{FakeTransport, LayerDependencies}
+  alias Zeroconf.Bonjour.Wire.{Frame, Header}
+  alias Zeroconf.{Error, Instance, Record, Service}
 
   @external_resource Boundary.Mix.manifest_path("boundary_references")
   @external_resource Boundary.Mix.manifest_path("boundary_modules")
   @external_resource Path.join(Mix.Project.manifest_path(), "compile.elixir")
 
+  defp start_zeroconf_bonjour(extra_opts \\ []) do
+    {:ok, transport} = FakeTransport.start_link()
+
+    backend_opts =
+      Keyword.merge(
+        [
+          transport: FakeTransport,
+          transport_opts: [endpoint: transport],
+          connect_timeout: 2_000,
+          register_timeout: 2_000,
+          reconfirm_timeout: 2_000
+        ],
+        extra_opts
+      )
+
+    handshake_task =
+      Task.async(fn ->
+        {:ok, conn_wire} = FakeTransport.peer_recv(transport, 1, 2_000)
+        {:ok, %Header{op: 1, ipc_flags: 0}, :connection} = Frame.decode_frame(conn_wire)
+        :ok = FakeTransport.peer_send(transport, 1, <<0, 0, 0, 0>>)
+      end)
+
+    {:ok, zc} = Zeroconf.start_link(backend: Zeroconf.Bonjour, backend_opts: backend_opts)
+    :ok = Task.await(handshake_task, 2_000)
+    {zc, transport}
+  end
+
   test "loads root module and satisfies layer boundaries" do
     assert Code.ensure_loaded?(Zeroconf.Bonjour)
     assert :ok == LayerDependencies.check_architecture()
+  end
+
+  describe "publishing (services, TXT updates, aliases, records)" do
+    test "register_service defaults to NoAutoRename, supports subtypes, empty TXT <<0>>, and TXT update" do
+      {zc, transport} = start_zeroconf_bonjour()
+      owner = self()
+
+      reg_task =
+        Task.async(fn ->
+          Zeroconf.register_service(zc,
+            name: "My App",
+            type: "_http._tcp",
+            port: 4000,
+            txt: [],
+            subtypes: ["_admin", "_v2"],
+            domain: "local",
+            interface_index: 4,
+            owner: owner
+          )
+        end)
+
+      {:ok, reg_wire} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, %Header{op: 5, ipc_flags: 4, client_context: ctx}, {:reg_service, req}} =
+        Frame.decode_frame(reg_wire)
+
+      assert Bitwise.band(req.flags, Frame.flag_no_auto_rename()) != 0
+      assert Bitwise.band(req.flags, Frame.flag_share_connection()) != 0
+      assert req.name == "My App"
+      assert req.regtype == "_http._tcp,_admin,_v2"
+      assert req.port == 4000
+      assert req.txt_record == <<0>>
+      assert req.interface_index == 4
+
+      {:ok, reply_wire} =
+        Frame.encode_reply(
+          {:reg_service_reply,
+           %{
+             flags: Frame.flag_add(),
+             # Live mDNSResponder writes interfaceIndex = 0 in reg_service_reply_op
+             # regardless of the interface_index requested in reg_service_request.
+             interface_index: 0,
+             error: 0,
+             name: "My App",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, reply_wire)
+
+      assert {:ok, ref, %Service{} = svc} = Task.await(reg_task, 2_000)
+      assert svc.name == "My App"
+      assert svc.type == "_http._tcp"
+      assert svc.domain == "local"
+      assert svc.subtypes == ["_admin", "_v2"]
+      assert svc.host == nil
+      assert svc.port == 4000
+      assert svc.txt == []
+      assert svc.interface_index == 4
+
+      # Update TXT in place via TXT_RECORD_INDEX.
+      assert :ok = Zeroconf.update_service_txt(zc, ref, [{"ver", "2"}, "tls"])
+      {:ok, upd_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 11, client_context: ^ctx, reg_index: 0xFFFF_FFFF},
+              {:update_record, %{rdata: <<5, "ver=2", 3, "tls">>}}} = Frame.decode_frame(upd_wire)
+
+      # Cancel sends cancel_request and is idempotent.
+      assert :ok = Zeroconf.cancel(zc, ref)
+      {:ok, cancel_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx}, :cancel} =
+               Frame.decode_frame(cancel_wire)
+
+      assert {:error, :not_found} = Zeroconf.cancel(zc, ref)
+    end
+
+    test "register_service returns :collision on NoAutoRename conflict and supports auto_rename: true" do
+      {zc, transport} = start_zeroconf_bonjour()
+
+      # Default auto_rename: false collides via async_error -65548.
+      t1 =
+        Task.async(fn ->
+          Zeroconf.register_service(zc, name: "Dup", type: "_http._tcp", port: 8080)
+        end)
+
+      {:ok, wire1} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, %Header{op: 5, client_context: ctx1}, {:reg_service, req1}} =
+        Frame.decode_frame(wire1)
+
+      assert Bitwise.band(req1.flags, Frame.flag_no_auto_rename()) != 0
+
+      {:ok, conflict} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_name_conflict()}},
+          ctx1
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, conflict)
+      assert {:error, :collision} = Task.await(t1, 2_000)
+
+      # Drain automatic cancel frame sent by Mux.
+      {:ok, cancel_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx1}, :cancel} =
+               Frame.decode_frame(cancel_wire)
+
+      # auto_rename: true clears NoAutoRename and accepts daemon-assigned name.
+      t2 =
+        Task.async(fn ->
+          Zeroconf.register_service(zc,
+            name: "Dup",
+            type: "_http._tcp",
+            port: 8080,
+            auto_rename: true
+          )
+        end)
+
+      {:ok, wire2} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, %Header{op: 5, client_context: ctx2}, {:reg_service, req2}} =
+        Frame.decode_frame(wire2)
+
+      assert Bitwise.band(req2.flags, Frame.flag_no_auto_rename()) == 0
+
+      {:ok, renamed} =
+        Frame.encode_reply(
+          {:reg_service_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 0,
+             error: 0,
+             name: "Dup (2)",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx2
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, renamed)
+      assert {:ok, _ref, %Service{name: "Dup (2)"}} = Task.await(t2, 2_000)
+    end
+
+    test "register_alias publishes A/AAAA via reg_record, enforces local Unique collision, and supports update_record" do
+      {zc, transport} = start_zeroconf_bonjour()
+      owner = self()
+
+      t1 =
+        Task.async(fn ->
+          Zeroconf.register_alias(zc, "myalias.local", {192, 168, 1, 50},
+            interface_index: 4,
+            ttl: 120,
+            owner: owner
+          )
+        end)
+
+      {:ok, wire1} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, %Header{op: 2, reg_index: idx1, client_context: ctx1}, {:reg_record, rec1}} =
+        Frame.decode_frame(wire1)
+
+      assert Bitwise.band(rec1.flags, Frame.flag_unique()) != 0
+      assert rec1.fullname == "myalias.local"
+      assert rec1.rr_type == 1
+      assert rec1.rr_class == 1
+      assert rec1.rdata == <<192, 168, 1, 50>>
+      assert rec1.ttl == 120
+      assert rec1.interface_index == 4
+
+      {:ok, ack1} =
+        Frame.encode_reply({:reg_record_reply, %{flags: 0, interface_index: 4, error: 0}}, ctx1)
+
+      :ok = FakeTransport.peer_send(transport, 1, ack1)
+      assert {:ok, ref1} = Task.await(t1, 2_000)
+
+      # Local Unique RRSet collision rejects immediately without sending another wire frame.
+      assert {:error, :collision} =
+               Zeroconf.register_alias(zc, "MYALIAS.local.", {192, 168, 1, 51},
+                 interface_index: 4
+               )
+
+      # IPv6 AAAA alias for same hostname does not collide with A record.
+      t2 =
+        Task.async(fn ->
+          Zeroconf.register_alias(zc, "myalias.local", {0xFE80, 0, 0, 0, 0, 0, 0, 1},
+            interface_index: 4,
+            shared: true,
+            owner: owner
+          )
+        end)
+
+      {:ok, wire2} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 2, client_context: ctx2}, {:reg_record, rec2}} = Frame.decode_frame(wire2)
+      assert Bitwise.band(rec2.flags, Frame.flag_shared()) != 0
+      assert rec2.rr_type == 28
+      assert byte_size(rec2.rdata) == 16
+
+      {:ok, ack2} =
+        Frame.encode_reply({:reg_record_reply, %{flags: 0, interface_index: 4, error: 0}}, ctx2)
+
+      :ok = FakeTransport.peer_send(transport, 1, ack2)
+      assert {:ok, ref2} = Task.await(t2, 2_000)
+
+      # Update first record's rdata and TTL.
+      assert :ok = Zeroconf.update_record(zc, ref1, <<192, 168, 1, 99>>, ttl: 60)
+      {:ok, upd_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 11, reg_index: ^idx1},
+              {:update_record, %{rdata: <<192, 168, 1, 99>>, ttl: 60}}} =
+               Frame.decode_frame(upd_wire)
+
+      assert :ok = Zeroconf.cancel(zc, ref1)
+      assert {:ok, rem_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 3, reg_index: ^idx1}, {:remove_record, _}} =
+               Frame.decode_frame(rem_wire)
+
+      assert :ok = Zeroconf.cancel(zc, ref2)
+    end
+
+    test "register_record publishes arbitrary DNS records" do
+      {zc, transport} = start_zeroconf_bonjour()
+
+      record = %Record{
+        name: "custom.local",
+        type: :txt,
+        rdata: <<3, "a=1">>,
+        ttl: 90,
+        interface_index: 2
+      }
+
+      task = Task.async(fn -> Zeroconf.register_record(zc, record) end)
+      {:ok, wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 2, client_context: ctx}, {:reg_record, req}} = Frame.decode_frame(wire)
+      assert req.rr_type == 16
+      assert req.rdata == <<3, "a=1">>
+      assert req.ttl == 90
+
+      {:ok, ack} =
+        Frame.encode_reply({:reg_record_reply, %{flags: 0, interface_index: 2, error: 0}}, ctx)
+
+      :ok = FakeTransport.peer_send(transport, 1, ack)
+      assert {:ok, _ref} = Task.await(task, 2_000)
+    end
+  end
+
+  describe "browsing & watching" do
+    test "browse_services delivers added, removed, and :all_for_now events" do
+      {zc, transport} = start_zeroconf_bonjour()
+
+      assert {:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp", domain: "local")
+      {:ok, wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: ctx}, {:browse, req}} = Frame.decode_frame(wire)
+      assert req.regtype == "_http._tcp"
+      assert req.domain == "local"
+
+      # First reply has MoreComing set -> no :all_for_now yet.
+      {:ok, add1} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: Bitwise.bor(Frame.flag_add(), Frame.flag_more_coming()),
+             interface_index: 4,
+             error: 0,
+             name: "Alpha",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx
+        )
+
+      # Second reply clears MoreComing -> emits :all_for_now afterwards.
+      {:ok, rem1} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: 0,
+             interface_index: 4,
+             error: 0,
+             name: "Beta",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, add1 <> rem1)
+
+      assert_receive {:zeroconf, ^ref,
+                      {:service_added,
+                       %Instance{
+                         name: "Alpha",
+                         type: "_http._tcp",
+                         domain: "local",
+                         interface_index: 4
+                       }}}
+
+      assert_receive {:zeroconf, ^ref,
+                      {:service_removed,
+                       %Instance{
+                         name: "Beta",
+                         type: "_http._tcp",
+                         domain: "local",
+                         interface_index: 4
+                       }}}
+
+      assert_receive {:zeroconf, ^ref, :all_for_now}
+    end
+
+    test "browse_service_types uses _services._dns-sd._udp and parses both macOS reply shapes" do
+      {zc, transport} = start_zeroconf_bonjour()
+
+      assert {:ok, ref} = Zeroconf.browse_service_types(zc, domain: "local")
+      {:ok, wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: ctx}, {:browse, req}} = Frame.decode_frame(wire)
+      assert req.regtype == "_services._dns-sd._udp"
+
+      # Shape 1: Apple mDNSResponder layout (name="_http", regtype="_tcp.local.", domain=".").
+      {:ok, r1} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: Bitwise.bor(Frame.flag_add(), Frame.flag_more_coming()),
+             interface_index: 4,
+             error: 0,
+             name: "_http",
+             regtype: "_tcp.local.",
+             domain: "."
+           }},
+          ctx
+        )
+
+      # Shape 2: split regtype + domain layout (name="_ssh", regtype="_tcp.", domain="local.").
+      {:ok, r2} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: 0,
+             interface_index: 4,
+             error: 0,
+             name: "_ssh",
+             regtype: "_tcp.",
+             domain: "local."
+           }},
+          ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, r1 <> r2)
+
+      assert_receive {:zeroconf, ^ref, {:service_type_added, "_http._tcp", "local", 4}}
+      assert_receive {:zeroconf, ^ref, {:service_type_removed, "_ssh._tcp", "local", 4}}
+      assert_receive {:zeroconf, ^ref, :all_for_now}
+    end
+
+    test "browse_domains uses enumeration flags and translates domain events" do
+      {zc, transport} = start_zeroconf_bonjour()
+
+      assert {:ok, ref} = Zeroconf.browse_domains(zc, type: :register)
+      {:ok, wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 4, client_context: ctx}, {:enumeration, req}} = Frame.decode_frame(wire)
+      assert Bitwise.band(req.flags, Frame.flag_registration_domains()) != 0
+
+      {:ok, dom} =
+        Frame.encode_reply(
+          {:enumeration_reply,
+           %{flags: Frame.flag_add(), interface_index: 0, error: 0, domain: "local."}},
+          ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, dom)
+      assert_receive {:zeroconf, ^ref, {:domain_added, "local", 0}}
+      assert_receive {:zeroconf, ^ref, :all_for_now}
+    end
+  end
+
+  describe "resolution, querying, and reconfirm_record" do
+    test "resolve_service resolves SRV+TXT and streams filtered IP addresses" do
+      {zc, transport} = start_zeroconf_bonjour()
+      inst = %Instance{name: "Printer", type: "_ipp._tcp", domain: "local", interface_index: 4}
+
+      resolve_task = Task.async(fn -> Zeroconf.resolve_service(zc, inst, timeout: 2_000) end)
+
+      {:ok, res_wire} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, %Header{op: 7, client_context: res_ctx}, {:resolve, req}} =
+        Frame.decode_frame(res_wire)
+
+      assert req.name == "Printer"
+      assert req.regtype == "_ipp._tcp"
+      assert req.domain == "local"
+
+      {:ok, res_reply} =
+        Frame.encode_reply(
+          {:resolve_reply,
+           %{
+             flags: 0,
+             interface_index: 4,
+             error: 0,
+             fullname: "Printer._ipp._tcp.local.",
+             target: "printer.local.",
+             port: 631,
+             txt_record: <<7, "rp=auto", 5, "color">>
+           }},
+          res_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, res_reply)
+      assert {:ok, %Service{} = svc} = Task.await(resolve_task, 2_000)
+      assert svc.host == "printer.local"
+      assert svc.port == 631
+      assert svc.txt == [{"rp", "auto"}, "color"]
+
+      # Resolve cancel frame is sent immediately once SRV/TXT arrives.
+      {:ok, cancel_res} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^res_ctx}, :cancel} =
+               Frame.decode_frame(cancel_res)
+
+      # Enumerating addresses triggers addrinfo and cancels right after Enum.take(1).
+      addr_task = Task.async(fn -> Enum.take(svc.addresses, 1) end)
+      {:ok, ai_wire} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, %Header{op: 15, client_context: ai_ctx}, {:addrinfo, ai_req}} =
+        Frame.decode_frame(ai_wire)
+
+      assert ai_req.hostname == "printer.local"
+      assert ai_req.protocol == 3
+
+      # Send CNAME + NoSuchRecord (both filtered) + valid A record.
+      {:ok, f_cname} =
+        Frame.encode_reply(
+          {:addrinfo_reply,
+           %{
+             flags: 2,
+             interface_index: 4,
+             error: 0,
+             hostname: "printer.local.",
+             rr_type: 5,
+             rr_class: 1,
+             rdata: <<1, "x", 0>>,
+             ttl: 60
+           }},
+          ai_ctx
+        )
+
+      {:ok, f_nosuch} =
+        Frame.encode_reply(
+          {:addrinfo_reply,
+           %{
+             flags: 0,
+             interface_index: 4,
+             error: Frame.err_no_such_record(),
+             hostname: "printer.local.",
+             rr_type: 28,
+             rr_class: 1,
+             rdata: <<>>,
+             ttl: 0
+           }},
+          ai_ctx
+        )
+
+      {:ok, f_a} =
+        Frame.encode_reply(
+          {:addrinfo_reply,
+           %{
+             flags: 2,
+             interface_index: 4,
+             error: 0,
+             hostname: "printer.local.",
+             rr_type: 1,
+             rr_class: 1,
+             rdata: <<10, 0, 1, 7>>,
+             ttl: 120
+           }},
+          ai_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, f_cname <> f_nosuch <> f_a)
+      assert [{10, 0, 1, 7}] == Task.await(addr_task, 2_000)
+
+      {:ok, cancel_ai} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ai_ctx}, :cancel} =
+               Frame.decode_frame(cancel_ai)
+    end
+
+    test "query_record streams deduplicated records and cancels on halt" do
+      {zc, transport} = start_zeroconf_bonjour()
+
+      q_task =
+        Task.async(fn ->
+          Zeroconf.query_record(zc, "box.local", :txt, timeout: 2_000) |> Enum.take(1)
+        end)
+
+      {:ok, q_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 8, client_context: q_ctx}, {:query, q_req}} = Frame.decode_frame(q_wire)
+      assert q_req.name == "box.local"
+      assert q_req.rr_type == 16
+
+      {:ok, reply} =
+        Frame.encode_reply(
+          {:query_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "box.local.",
+             rr_type: 16,
+             rr_class: 1,
+             rdata: <<4, "k=v1">>,
+             ttl: 120
+           }},
+          q_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, reply)
+
+      assert [
+               %Record{
+                 name: "box.local",
+                 type: :txt,
+                 class: :in,
+                 rdata: <<4, "k=v1">>,
+                 ttl: 120,
+                 interface_index: 4
+               }
+             ] =
+               Task.await(q_task, 2_000)
+
+      {:ok, cancel_q} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^q_ctx}, :cancel} =
+               Frame.decode_frame(cancel_q)
+    end
+
+    test "resolve_address queries .in-addr.arpa. and .ip6.arpa. PTR records and decodes wire hostname" do
+      {zc, transport} = start_zeroconf_bonjour()
+
+      # IPv4 reverse lookup
+      v4_task =
+        Task.async(fn -> Zeroconf.resolve_address(zc, {192, 168, 1, 50}, timeout: 2_000) end)
+
+      {:ok, w4} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 8, client_context: ctx4}, {:query, q4}} = Frame.decode_frame(w4)
+      assert q4.name == "50.1.168.192.in-addr.arpa."
+      assert q4.rr_type == 12
+      assert q4.rr_class == 1
+
+      # Ignore non-Add reply first, then deliver Add PTR reply.
+      {:ok, rem_ptr} =
+        Frame.encode_reply(
+          {:query_reply,
+           %{
+             flags: 0,
+             interface_index: 0,
+             error: 0,
+             name: q4.name,
+             rr_type: 12,
+             rr_class: 1,
+             rdata: <<3, "old", 5, "local", 0>>,
+             ttl: 0
+           }},
+          ctx4
+        )
+
+      {:ok, add_ptr} =
+        Frame.encode_reply(
+          {:query_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: q4.name,
+             rr_type: 12,
+             rr_class: 1,
+             rdata: <<7, "myalias", 5, "local", 0>>,
+             ttl: 120
+           }},
+          ctx4
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, rem_ptr <> add_ptr)
+      assert {:ok, "myalias.local"} = Task.await(v4_task, 2_000)
+      {:ok, _cancel4} = FakeTransport.peer_recv(transport, 1)
+
+      # IPv6 reverse lookup
+      v6_task =
+        Task.async(fn ->
+          Zeroconf.resolve_address(zc, {0xFE80, 0, 0, 0, 0, 0, 0, 1}, timeout: 2_000)
+        end)
+
+      {:ok, w6} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 8, client_context: ctx6}, {:query, q6}} = Frame.decode_frame(w6)
+
+      assert q6.name ==
+               "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.e.f.ip6.arpa."
+
+      {:ok, add_ptr6} =
+        Frame.encode_reply(
+          {:query_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: q6.name,
+             rr_type: 12,
+             rr_class: 1,
+             rdata: <<5, "ipv6h", 5, "local", 0>>,
+             ttl: 120
+           }},
+          ctx6
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, add_ptr6)
+      assert {:ok, "ipv6h.local"} = Task.await(v6_task, 2_000)
+      {:ok, _cancel6} = FakeTransport.peer_recv(transport, 1)
+    end
+
+    test "reconfirm_record uses one-shot socket with 4-byte sync ack" do
+      {zc, transport} = start_zeroconf_bonjour()
+
+      rec = %Record{
+        name: "stale.local",
+        type: :a,
+        class: :in,
+        rdata: <<192, 168, 1, 9>>,
+        interface_index: 4
+      }
+
+      # Success (sync ack = 0) on connection #2.
+      ok_task = Task.async(fn -> Zeroconf.reconfirm_record(zc, rec) end)
+      {:ok, 2, wire_ok} = FakeTransport.peer_recv_any(transport, 2_000)
+
+      assert {:ok, %Header{op: 9, ipc_flags: 0}, {:reconfirm_record, decoded}} =
+               Frame.decode_frame(wire_ok)
+
+      assert decoded.fullname == "stale.local"
+      assert decoded.rr_type == 1
+      assert decoded.rdata == <<192, 168, 1, 9>>
+
+      # Deliver 4-byte sync ack fragmented into 2+2 bytes.
+      :ok = FakeTransport.peer_send(transport, 2, <<0, 0>>)
+      :ok = FakeTransport.peer_send(transport, 2, <<0, 0>>)
+      assert :ok = Task.await(ok_task, 2_000)
+      assert FakeTransport.conn_closed?(transport, 2)
+
+      # Non-zero status returns %Zeroconf.Error{} on connection #3.
+      err_task = Task.async(fn -> Zeroconf.reconfirm_record(zc, rec) end)
+      {:ok, 3, _wire_err} = FakeTransport.peer_recv_any(transport, 2_000)
+      code = Frame.err_bad_param()
+      :ok = FakeTransport.peer_send(transport, 3, <<code::signed-big-32>>)
+
+      assert {:error, %Error{reason: :daemon_error, detail: :bad_param}} =
+               Task.await(err_task, 2_000)
+
+      assert FakeTransport.conn_closed?(transport, 3)
+    end
+  end
+
+  describe "owner crash & fatal daemon disconnect recovery" do
+    test "owner exit automatically cancels underlying Bonjour browse" do
+      {zc, transport} = start_zeroconf_bonjour()
+
+      owner =
+        spawn(fn ->
+          {:ok, _ref} = Zeroconf.browse_services(zc, "_http._tcp")
+          receive do: (:stop -> :ok)
+        end)
+
+      {:ok, browse_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: ctx}, _} = Frame.decode_frame(browse_wire)
+
+      Process.exit(owner, :kill)
+
+      {:ok, cancel_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx}, :cancel} =
+               Frame.decode_frame(cancel_wire)
+    end
+
+    @tag capture_log: true
+    test "daemon EOF flushes :disconnected error to active watchers and stops Zeroconf.Server for clean supervisor restart" do
+      {:ok, transport} = FakeTransport.start_link()
+      Process.flag(:trap_exit, true)
+
+      backend_opts = [
+        transport: FakeTransport,
+        transport_opts: [endpoint: transport],
+        connect_timeout: 2_000
+      ]
+
+      # Start Zeroconf under a Supervisor so we verify clean restart after disconnect.
+      handshake_task =
+        Task.async(fn ->
+          {:ok, 1, _conn1} = FakeTransport.peer_recv_any(transport, 2_000)
+          :ok = FakeTransport.peer_send(transport, 1, <<0, 0, 0, 0>>)
+        end)
+
+      {:ok, sup} =
+        Supervisor.start_link(
+          [
+            {Zeroconf,
+             name: :bonjour_restart_test, backend: Zeroconf.Bonjour, backend_opts: backend_opts}
+          ],
+          strategy: :one_for_one
+        )
+
+      :ok = Task.await(handshake_task, 2_000)
+
+      pid1 = Process.whereis(:bonjour_restart_test)
+      assert is_pid(pid1)
+      mon1 = Process.monitor(pid1)
+
+      {:ok, browse_ref} = Zeroconf.browse_services(:bonjour_restart_test, "_http._tcp")
+      {:ok, _browse_wire} = FakeTransport.peer_recv(transport, 1)
+
+      # Simulate fatal mDNSResponder disconnect.
+      :ok = FakeTransport.peer_close(transport, 1)
+
+      # Active watcher receives exactly one :disconnected error event.
+      assert_receive {:zeroconf, ^browse_ref, {:error, %Error{reason: :disconnected}}}, 2_000
+      refute_receive {:zeroconf, ^browse_ref, {:error, _}}, 50
+
+      # First Zeroconf.Server incarnation stops with {:disconnected, :closed}.
+      assert_receive {:DOWN, ^mon1, :process, ^pid1, {:disconnected, :closed}}, 2_000
+
+      # Supervisor automatically restarts Zeroconf.Server, which opens connection #2.
+      {:ok, 2, conn2} = FakeTransport.peer_recv_any(transport, 2_000)
+      assert {:ok, %Header{op: 1}, :connection} = Frame.decode_frame(conn2)
+      :ok = FakeTransport.peer_send(transport, 2, <<0, 0, 0, 0>>)
+
+      pid2 = wait_for_restarted(:bonjour_restart_test, pid1, 40)
+      assert is_pid(pid2)
+      assert pid2 != pid1
+
+      # New incarnation is live and serves new operations.
+      assert {:ok, ref2} = Zeroconf.browse_services(:bonjour_restart_test, "_ssh._tcp")
+      assert {:ok, _wire2} = FakeTransport.peer_recv(transport, 2)
+      assert :ok = Zeroconf.cancel(:bonjour_restart_test, ref2)
+
+      Supervisor.stop(sup)
+    end
+
+    test "returns {:error, %Error{reason: :disconnected}} when initial connect fails" do
+      {:ok, transport} = FakeTransport.start_link(connect_result: {:error, :enoent})
+      Process.flag(:trap_exit, true)
+
+      assert {:error, %Error{reason: :disconnected, detail: :enoent}} =
+               Zeroconf.start_link(
+                 backend: Zeroconf.Bonjour,
+                 backend_opts: [
+                   transport: FakeTransport,
+                   transport_opts: [endpoint: transport],
+                   connect_timeout: 500
+                 ]
+               )
+    end
+
+    test "resolve_host filters by family and returns empty stream on timeout" do
+      {zc, transport} = start_zeroconf_bonjour()
+
+      # Request IPv6-only addresses for host.local.
+      task =
+        Task.async(fn ->
+          Zeroconf.resolve_host(zc, "dual.local", family: :inet6, timeout: 2_000) |> Enum.take(1)
+        end)
+
+      {:ok, ai_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 15, client_context: ctx}, {:addrinfo, req}} = Frame.decode_frame(ai_wire)
+      assert req.protocol == Frame.protocol_ipv6()
+
+      # Deliver an IPv4 reply (must be filtered out) followed by an IPv6 reply.
+      {:ok, f4} =
+        Frame.encode_reply(
+          {:addrinfo_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             hostname: "dual.local.",
+             rr_type: 1,
+             rr_class: 1,
+             rdata: <<10, 0, 0, 1>>,
+             ttl: 120
+           }},
+          ctx
+        )
+
+      {:ok, f6} =
+        Frame.encode_reply(
+          {:addrinfo_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             hostname: "dual.local.",
+             rr_type: 28,
+             rr_class: 1,
+             rdata: <<0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7>>,
+             ttl: 120
+           }},
+          ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, f4 <> f6)
+      assert [{0xFE80, 0, 0, 0, 0, 0, 0, 7}] == Task.await(task, 2_000)
+      {:ok, _cancel} = FakeTransport.peer_recv(transport, 1)
+
+      # Timeout with no answers yields [] cleanly.
+      timeout_task =
+        Task.async(fn ->
+          Zeroconf.resolve_host(zc, "quiet.local", timeout: 50) |> Enum.to_list()
+        end)
+
+      {:ok, _q_wire} = FakeTransport.peer_recv(transport, 1)
+      assert [] == Task.await(timeout_task, 2_000)
+      {:ok, _q_cancel} = FakeTransport.peer_recv(transport, 1)
+    end
+  end
+
+  describe "validation, edge cases, and error classification" do
+    test "init/1 validates backend_opts and forwards connect_timeout into transport_opts" do
+      assert {:error, %Error{reason: :invalid_option, detail: {:opts, :bad}}} =
+               Zeroconf.Bonjour.init(:bad)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:transport, nil}}} =
+               Zeroconf.Bonjour.init(transport: nil)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:transport_opts, :bad}}} =
+               Zeroconf.Bonjour.init(transport: FakeTransport, transport_opts: :bad)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:path, ""}}} =
+               Zeroconf.Bonjour.init(transport: FakeTransport, path: "")
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:path, 123}}} =
+               Zeroconf.Bonjour.init(transport: FakeTransport, path: 123)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:path, "bad\0sock"}}} =
+               Zeroconf.Bonjour.init(transport: FakeTransport, path: "bad\0sock")
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:connect_timeout, -1}}} =
+               Zeroconf.Bonjour.init(transport: FakeTransport, connect_timeout: -1)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:register_timeout, :bad}}} =
+               Zeroconf.Bonjour.init(transport: FakeTransport, register_timeout: :bad)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:reconfirm_timeout, -5}}} =
+               Zeroconf.Bonjour.init(transport: FakeTransport, reconfirm_timeout: -5)
+
+      # Valid connect_timeout is forwarded to transport.connect/1 and reconfirm uses bounded connect_timeout.
+      {zc, transport} = start_zeroconf_bonjour(connect_timeout: 1_234, reconfirm_timeout: 150)
+
+      assert [conn1_opts] = FakeTransport.connect_opts_history(transport)
+      assert Keyword.get(conn1_opts, :connect_timeout) == 1_234
+
+      rec = %Record{name: "stale.local", type: :a, rdata: <<10, 0, 0, 1>>}
+      reconf_task = Task.async(fn -> Zeroconf.reconfirm_record(zc, rec) end)
+      {:ok, 2, _wire} = FakeTransport.peer_recv_any(transport, 2_000)
+      :ok = FakeTransport.peer_send(transport, 2, <<0, 0, 0, 0>>)
+      assert :ok = Task.await(reconf_task, 2_000)
+
+      assert [_conn1_opts, conn2_opts] = FakeTransport.connect_opts_history(transport)
+      reconf_ct = Keyword.get(conn2_opts, :connect_timeout)
+      assert is_integer(reconf_ct) and reconf_ct >= 0 and reconf_ct <= 150
+    end
+
+    test "stalled register_service and reconfirm_record return {:error, %Error{reason: :timeout}} before Zeroconf.Server timeout" do
+      {zc, transport} = start_zeroconf_bonjour(register_timeout: 60, reconfirm_timeout: 60)
+
+      # Stalled register_service returns structured timeout error and cancels cleanly.
+      assert {:error, %Error{reason: :timeout, detail: :register_service}} =
+               Zeroconf.register_service(zc, name: "Slow", type: "_http._tcp", port: 4000)
+
+      assert {:ok, _reg_wire} = FakeTransport.peer_recv(transport, 1)
+      assert {:ok, cancel_wire} = FakeTransport.peer_recv(transport, 1)
+      assert {:ok, %Header{op: 63}, :cancel} = Frame.decode_frame(cancel_wire)
+
+      # Stalled reconfirm_record returns structured timeout error and closes one-shot socket.
+      rec = %Record{name: "slow.local", type: :a, rdata: <<10, 0, 0, 2>>}
+      assert {:error, %Error{reason: :timeout}} = Zeroconf.reconfirm_record(zc, rec)
+      assert FakeTransport.conn_closed?(transport, 2)
+    end
+
+    test "normalizes empty host/target to nil and preserves escaped trailing dots" do
+      {zc, transport} = start_zeroconf_bonjour()
+      owner = self()
+
+      # register_service with host: "" normalizes to host: nil
+      reg_task =
+        Task.async(fn ->
+          Zeroconf.register_service(zc,
+            name: "EmptyHost",
+            type: "_http._tcp",
+            port: 4000,
+            host: "",
+            owner: owner
+          )
+        end)
+
+      {:ok, reg_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 5, client_context: ctx1}, _} = Frame.decode_frame(reg_wire)
+
+      {:ok, reg_reply} =
+        Frame.encode_reply(
+          {:reg_service_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 0,
+             error: 0,
+             name: "EmptyHost",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx1
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, reg_reply)
+      assert {:ok, _ref, %Service{host: nil}} = Task.await(reg_task, 2_000)
+
+      # resolve_service with target "." normalizes to host: nil, and escaped trailing dot in domain is preserved
+      inst = %Instance{name: "Esc", type: "_http._tcp", domain: "foo\\..", interface_index: 0}
+      res_task = Task.async(fn -> Zeroconf.resolve_service(zc, inst, timeout: 2_000) end)
+
+      {:ok, res_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 7, client_context: ctx2}, _} = Frame.decode_frame(res_wire)
+
+      {:ok, res_reply} =
+        Frame.encode_reply(
+          {:resolve_reply,
+           %{
+             flags: 0,
+             interface_index: 0,
+             error: 0,
+             fullname: "Esc._http._tcp.foo\\..",
+             target: ".",
+             port: 4000,
+             txt_record: <<0>>
+           }},
+          ctx2
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, res_reply)
+      assert {:ok, %Service{host: nil, domain: "foo\\."}} = Task.await(res_task, 2_000)
+      {:ok, _cancel_res} = FakeTransport.peer_recv(transport, 1)
+
+      # browse_domains preserves escaped trailing dots (`foo\..` -> `foo\.`, `foo\.` -> `foo\.`, `foo\\.` -> `foo\\`)
+      {:ok, dom_ref} = Zeroconf.browse_domains(zc)
+      {:ok, dom_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 4, client_context: dom_ctx}, _} = Frame.decode_frame(dom_wire)
+
+      {:ok, d1} =
+        Frame.encode_reply(
+          {:enumeration_reply,
+           %{flags: Frame.flag_add(), interface_index: 0, error: 0, domain: "foo\\.."}},
+          dom_ctx
+        )
+
+      {:ok, d2} =
+        Frame.encode_reply(
+          {:enumeration_reply,
+           %{flags: Frame.flag_add(), interface_index: 0, error: 0, domain: "foo\\."}},
+          dom_ctx
+        )
+
+      {:ok, d3} =
+        Frame.encode_reply(
+          {:enumeration_reply,
+           %{flags: Frame.flag_add(), interface_index: 0, error: 0, domain: "foo\\\\."}},
+          dom_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, d1 <> d2 <> d3)
+      assert_receive {:zeroconf, ^dom_ref, {:domain_added, "foo\\.", 0}}
+      assert_receive {:zeroconf, ^dom_ref, {:domain_added, "foo\\.", 0}}
+      assert_receive {:zeroconf, ^dom_ref, {:domain_added, "foo\\\\", 0}}
+    end
+
+    test "rejects out-of-range IPv6 tuples, mismatched handle kinds, and classifies local validation errors" do
+      {:ok, transport} = FakeTransport.start_link()
+
+      handshake =
+        Task.async(fn ->
+          {:ok, _wire} = FakeTransport.peer_recv(transport, 1, 2_000)
+          :ok = FakeTransport.peer_send(transport, 1, <<0, 0, 0, 0>>)
+        end)
+
+      {:ok, state} =
+        Zeroconf.Bonjour.init(
+          transport: FakeTransport,
+          transport_opts: [endpoint: transport],
+          connect_timeout: 2_000
+        )
+
+      :ok = Task.await(handshake, 2_000)
+
+      # Direct resolve_address with out-of-range or non-integer IPv6 tuple returns :invalid_rdata
+      assert {:error, %Error{reason: :invalid_rdata, detail: :invalid_ip}, _} =
+               Zeroconf.Bonjour.resolve_address({0x1_0000, 0, 0, 0, 0, 0, 0, 1}, [], state)
+
+      assert {:error, %Error{reason: :invalid_rdata, detail: :invalid_ip}, _} =
+               Zeroconf.Bonjour.resolve_address({-1, 0, 0, 0, 0, 0, 0, 1}, [], state)
+
+      assert {:error, %Error{reason: :invalid_rdata, detail: :invalid_ip}, _} =
+               Zeroconf.Bonjour.resolve_address({:bad, 0, 0, 0, 0, 0, 0, 1}, [], state)
+
+      # Handle-kind mismatch returns :invalid_state, unknown handle returns :not_found
+      {:ok, browse_handle, state} = Zeroconf.Bonjour.browse_services("_http._tcp", [], state)
+      {:ok, _wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:error, %Error{reason: :invalid_state, detail: :not_a_service}, ^state} =
+               Zeroconf.Bonjour.update_service_txt(browse_handle, ["k=v"], state)
+
+      assert {:error, %Error{reason: :invalid_state, detail: :not_a_record}, ^state} =
+               Zeroconf.Bonjour.update_record(browse_handle, <<1, 2, 3, 4>>, [], state)
+
+      unknown_ref = make_ref()
+
+      assert {:error, %Error{reason: :not_found}, ^state} =
+               Zeroconf.Bonjour.update_service_txt(unknown_ref, ["k=v"], state)
+
+      assert {:error, %Error{reason: :not_found}, ^state} =
+               Zeroconf.Bonjour.update_record(unknown_ref, <<1, 2, 3, 4>>, [], state)
+
+      # Local encoding/validation errors map to structured reasons rather than :daemon_error
+      assert {:error, %Error{reason: :invalid_dns_name, detail: :embedded_nul}, ^state} =
+               Zeroconf.Bonjour.browse_services("_http\0._tcp", [], state)
+
+      assert {:error, %Error{reason: :invalid_dns_name, detail: :invalid_escape}, ^state} =
+               Zeroconf.Bonjour.register_alias("bad\\9.local", {10, 0, 0, 1}, [], state)
+
+      big_rec = %Record{
+        name: "big.local",
+        type: :txt,
+        rdata: :binary.copy(<<1>>, 70_000)
+      }
+
+      assert {:error, %Error{reason: :invalid_rdata, detail: :rdata_too_large}, ^state} =
+               Zeroconf.Bonjour.reconfirm_record(big_rec, state)
+
+      :ok = Zeroconf.Bonjour.terminate(:normal, state)
+    end
+  end
+
+  defp wait_for_restarted(_name, _old_pid, 0), do: nil
+
+  defp wait_for_restarted(name, old_pid, attempts) do
+    case Process.whereis(name) do
+      pid when is_pid(pid) and pid != old_pid ->
+        pid
+
+      _other ->
+        Process.sleep(10)
+        wait_for_restarted(name, old_pid, attempts - 1)
+    end
   end
 end
