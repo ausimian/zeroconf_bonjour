@@ -1,0 +1,16 @@
+/_build/
+/cover/
+/deps/
+/doc/
+/priv/plts/
+/.fetch
+/.elixir_ls/
+/.lexical/
+/.expert/
+/tmp/
+/laws/postlude/*/.lake/
+/laws/postlude/*/lake-manifest.json
+.DS_Store
+erl_crash.dump
+*.ez
+*.beam
