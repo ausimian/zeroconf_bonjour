@@ -895,9 +895,11 @@ defmodule Zeroconf.Bonjour.Machine.MuxTest do
       assert m_capped.operations[svc_hdr.client_context].last_mutation ==
                {:update_record, :child1, 64}
 
-      # Interleaved service TXT update overwrites child mutation; errors route to :svc1 without killing it.
+      # Interleaved service TXT update transitions to :ambiguous; errors route to :svc1 without killing it.
       {m8, [{:send, _txt_frame}]} =
         Mux.step(m_capped, {:update_service_txt, :svc1, <<1, "t">>, 0})
+
+      assert m8.operations[svc_hdr.client_context].last_mutation == :ambiguous
 
       {m9, txt_e1} =
         Mux.step(
@@ -915,13 +917,15 @@ defmodule Zeroconf.Bonjour.Machine.MuxTest do
 
       assert txt_e1 == [{:deliver, :svc1, {:error, :bad_param}}]
       assert txt_e2 == [{:deliver, :svc1, {:error, :no_memory}}]
+      assert m10.operations[svc_hdr.client_context].last_mutation == :ambiguous
 
-      # Child cancel sets {:remove_record, :child1}; first late error targets :child1, further fallback to :svc1.
+      # Once ambiguous, child cancel remains :ambiguous so late errors route to :svc1 without misrouting.
       {m11, [{:send, _u3}]} =
         Mux.step(m10, {:update_record, :child1, %{flags: 0, rdata: <<1, "z">>, ttl: 60}})
 
       {m12, [{:send, _rem}]} = Mux.step(m11, {:cancel, :child1})
       refute Map.has_key?(m12.refs, :child1)
+      assert m12.operations[svc_hdr.client_context].last_mutation == :ambiguous
 
       {m13, late_e1} =
         Mux.step(
@@ -930,7 +934,7 @@ defmodule Zeroconf.Bonjour.Machine.MuxTest do
            {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}}}
         )
 
-      assert late_e1 == [{:deliver, :child1, {:error, :bad_param}}]
+      assert late_e1 == [{:deliver, :svc1, {:error, :bad_param}}]
 
       {m14, late_e2} =
         Mux.step(
@@ -941,6 +945,102 @@ defmodule Zeroconf.Bonjour.Machine.MuxTest do
 
       assert late_e2 == [{:deliver, :svc1, {:error, :no_memory}}]
       assert Map.has_key?(m14.operations, svc_hdr.client_context)
+    end
+
+    test "interleaved child mutations mark service :ambiguous and never misattribute or remove another child" do
+      m0 = connected_mux()
+
+      svc =
+        {:reg_service,
+         %{
+           flags: 0,
+           interface_index: 0,
+           name: "InterleavedApp",
+           regtype: "_http._tcp",
+           domain: "local",
+           host: "",
+           port: 4000,
+           txt_record: <<>>
+         }}
+
+      {m1, [{:send, svc_frame}]} = Mux.step(m0, {:open, :svc1, svc})
+      {:ok, svc_hdr, _} = Frame.decode_frame(svc_frame)
+
+      {m2, [{:deliver, :svc1, {:reg_service_reply, %{error: 0}}}]} =
+        Mux.step(
+          m1,
+          {:reply, %Header{op: 65, client_context: svc_hdr.client_context},
+           {:reg_service_reply,
+            %{
+              flags: 2,
+              interface_index: 0,
+              error: 0,
+              name: "InterleavedApp",
+              regtype: "_http._tcp.",
+              domain: "local."
+            }}}
+        )
+
+      # Case 1: update child A twice -> add child B -> delayed error from A routes to :svc1
+      # and MUST NOT remove child B (subsequent updates to child B remain valid).
+      {m3, [{:send, _}]} =
+        Mux.step(
+          m2,
+          {:add_record, :svc1, :child_a, %{flags: 0, rr_type: 16, rdata: <<1, "a">>, ttl: 60}}
+        )
+
+      {m4, [{:send, _}]} =
+        Mux.step(m3, {:update_record, :child_a, %{flags: 0, rdata: <<2, "a1">>, ttl: 60}})
+
+      {m5, [{:send, _}]} =
+        Mux.step(m4, {:update_record, :child_a, %{flags: 0, rdata: <<2, "a2">>, ttl: 60}})
+
+      {m6, [{:send, _}]} =
+        Mux.step(
+          m5,
+          {:add_record, :svc1, :child_b, %{flags: 0, rr_type: 16, rdata: <<1, "b">>, ttl: 60}}
+        )
+
+      assert m6.operations[svc_hdr.client_context].last_mutation == :ambiguous
+
+      {m7, delayed_a_err} =
+        Mux.step(
+          m6,
+          {:reply, %Header{op: 73, client_context: svc_hdr.client_context, reg_index: 0},
+           {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}}}
+        )
+
+      assert delayed_a_err == [{:deliver, :svc1, {:error, :bad_param}}]
+      assert Map.has_key?(m7.refs, :child_b)
+      assert Map.has_key?(m7.refs, :child_a)
+
+      # Case 2: update child B twice after A -> delayed errors route to :svc1, never misattributed to B.
+      {m8, [{:send, _}]} =
+        Mux.step(m7, {:update_record, :child_b, %{flags: 0, rdata: <<2, "b1">>, ttl: 60}})
+
+      {m9, [{:send, _}]} =
+        Mux.step(m8, {:update_record, :child_b, %{flags: 0, rdata: <<2, "b2">>, ttl: 60}})
+
+      assert m9.operations[svc_hdr.client_context].last_mutation == :ambiguous
+
+      {m10, err1} =
+        Mux.step(
+          m9,
+          {:reply, %Header{op: 73, client_context: svc_hdr.client_context, reg_index: 0},
+           {:async_error, %{flags: 0, interface_index: 0, error: -65_539}}}
+        )
+
+      {m11, err2} =
+        Mux.step(
+          m10,
+          {:reply, %Header{op: 73, client_context: svc_hdr.client_context, reg_index: 0},
+           {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}}}
+        )
+
+      assert err1 == [{:deliver, :svc1, {:error, :no_memory}}]
+      assert err2 == [{:deliver, :svc1, {:error, :bad_param}}]
+      assert Map.has_key?(m11.refs, :child_a)
+      assert Map.has_key?(m11.refs, :child_b)
     end
   end
 

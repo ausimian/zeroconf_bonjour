@@ -575,14 +575,7 @@ defmodule Zeroconf.Bonjour.ServerTest do
       :ok = FakeTransport.peer_send(transport, 1, svc_reply)
       assert_receive {:bonjour, ^svc_ref, {:reg_service_reply, %{name: "App"}}}
 
-      # Update default TXT uses TXT_RECORD_INDEX (0xFFFF_FFFF).
-      assert :ok = Server.update_service_txt(server, svc_ref, <<3, "a=1">>, 0)
-      {:ok, txt_wire} = FakeTransport.peer_recv(transport, 1)
-
-      assert {:ok, %Header{op: 11, client_context: ^svc_ctx, reg_index: 0xFFFF_FFFF},
-              {:update_record, %{rdata: <<3, "a=1">>}}} = Frame.decode_frame(txt_wire)
-
-      # Add child record and verify async_error attribution.
+      # Add child record first (uncontended mutation) and verify async_error rolls back child_ref.
       {:ok, child_ref} =
         Server.add_record(server, svc_ref, %{flags: 0, rr_type: 16, rdata: <<1, "x">>, ttl: 60})
 
@@ -599,6 +592,13 @@ defmodule Zeroconf.Bonjour.ServerTest do
 
       :ok = FakeTransport.peer_send(transport, 1, err_frame)
       assert_receive {:bonjour, ^child_ref, {:error, :bad_param}}
+
+      # Update default TXT uses TXT_RECORD_INDEX (0xFFFF_FFFF).
+      assert :ok = Server.update_service_txt(server, svc_ref, <<3, "a=1">>, 0)
+      {:ok, txt_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 11, client_context: ^svc_ctx, reg_index: 0xFFFF_FFFF},
+              {:update_record, %{rdata: <<3, "a=1">>}}} = Frame.decode_frame(txt_wire)
 
       assert :ok = Server.cancel(server, svc_ref)
     end
@@ -711,15 +711,112 @@ defmodule Zeroconf.Bonjour.ServerTest do
       assert_receive {:forwarded, :owner_a, {:bonjour, ^svc_ref, {:error, txt_second}}}
       assert [txt_first, txt_second] == [:bad_param, :no_memory]
 
-      # Cancelling child drops the first late error on child_ref and routes any further service-context
-      # error only to owner_a (parent service), never to owner_b.
+      # Once ambiguous, cancelling child routes late service-context errors only to owner_a
+      # (parent service), never to child_ref or owner_b.
       assert :ok = Server.cancel(server, child_ref)
       {:ok, _rem_wire} = FakeTransport.peer_recv(transport, 1)
       :ok = FakeTransport.peer_send(transport, 1, e_param <> e_mem)
 
-      assert_receive {:forwarded, :owner_a, {:bonjour, ^svc_ref, {:error, :no_memory}}}
+      assert_receive {:forwarded, :owner_a, {:bonjour, ^svc_ref, {:error, post_first}}}
+      assert_receive {:forwarded, :owner_a, {:bonjour, ^svc_ref, {:error, post_second}}}
+      assert [post_first, post_second] == [:bad_param, :no_memory]
       refute_receive {:forwarded, :owner_a, {:bonjour, ^child_ref, _}}, 50
       refute_receive {:forwarded, :owner_b, _}, 50
+
+      assert :ok = Server.cancel(server, svc_ref)
+    end
+
+    test "interleaved service child updates and additions route ambiguous errors to parent without removing new child" do
+      {server, transport} = start_connected_server()
+
+      svc_req =
+        {:reg_service,
+         %{
+           flags: Frame.flag_no_auto_rename(),
+           interface_index: 0,
+           name: "MultiChild",
+           regtype: "_http._tcp",
+           domain: "local",
+           host: "",
+           port: 4000,
+           txt_record: <<>>
+         }}
+
+      {:ok, svc_ref} = Server.open(server, svc_req)
+      {:ok, svc_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 5, client_context: svc_ctx}, _} = Frame.decode_frame(svc_wire)
+
+      {:ok, svc_reply} =
+        Frame.encode_reply(
+          {:reg_service_reply,
+           %{
+             flags: 2,
+             interface_index: 0,
+             error: 0,
+             name: "MultiChild",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          svc_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, svc_reply)
+      assert_receive {:bonjour, ^svc_ref, {:reg_service_reply, _}}
+
+      # Add child A, update A twice, then add child B before A's error arrives.
+      {:ok, child_a} =
+        Server.add_record(server, svc_ref, %{flags: 0, rr_type: 16, rdata: <<1, "a">>, ttl: 60})
+
+      {:ok, _} = FakeTransport.peer_recv(transport, 1)
+
+      assert :ok =
+               Server.update_record(server, child_a, %{flags: 0, rdata: <<2, "a1">>, ttl: 60})
+
+      assert :ok =
+               Server.update_record(server, child_a, %{flags: 0, rdata: <<2, "a2">>, ttl: 60})
+
+      {:ok, _} = FakeTransport.peer_recv(transport, 1)
+      {:ok, _} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, child_b} =
+        Server.add_record(server, svc_ref, %{flags: 0, rr_type: 16, rdata: <<1, "b">>, ttl: 60})
+
+      {:ok, _} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, e_param} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}},
+          svc_ctx
+        )
+
+      {:ok, e_mem} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: -65_539}},
+          svc_ctx
+        )
+
+      # Delayed error from A must route to svc_ref and MUST NOT remove child_b.
+      :ok = FakeTransport.peer_send(transport, 1, e_param)
+      assert_receive {:bonjour, ^svc_ref, {:error, :bad_param}}
+      refute_receive {:bonjour, ^child_b, _}, 50
+
+      # Updating child B twice succeeds (not :bad_reference); delayed errors route to svc_ref, not child_b.
+      assert :ok =
+               Server.update_record(server, child_b, %{flags: 0, rdata: <<2, "b1">>, ttl: 60})
+
+      assert :ok =
+               Server.update_record(server, child_b, %{flags: 0, rdata: <<2, "b2">>, ttl: 60})
+
+      {:ok, _} = FakeTransport.peer_recv(transport, 1)
+      {:ok, _} = FakeTransport.peer_recv(transport, 1)
+
+      :ok = FakeTransport.peer_send(transport, 1, e_mem <> e_param)
+
+      assert_receive {:bonjour, ^svc_ref, {:error, first}}
+      assert_receive {:bonjour, ^svc_ref, {:error, second}}
+      assert [first, second] == [:no_memory, :bad_param]
+      refute_receive {:bonjour, ^child_b, _}, 50
+      refute_receive {:bonjour, ^child_a, _}, 50
 
       assert :ok = Server.cancel(server, svc_ref)
     end

@@ -13,10 +13,12 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
     - a stable per-record `update_context` for standalone `reg_record` updates
       so delayed or reordered asynchronous update errors remain observable with
       O(1) bookkeeping per active updated record; and
-    - bounded consecutive child-update attribution (up to 64) for
+    - bounded consecutive single-target child-update attribution (up to 64) for
       service-attached `add_record` updates sharing the parent service's
-      `client_context`, falling back to the parent service reference when
-      errors cannot be disambiguated on the wire.
+      `client_context`, transitioning permanently to `:ambiguous` whenever
+      mutations on distinct targets on the same service interleave so delayed
+      errors route to the parent service reference and never misattribute to or
+      destructively roll back another child record.
   - Local uniqueness enforcement across active `Unique` / `KnownUnique`
     `reg_record_request` registrations sharing a connection (working around
     `mDNSResponder` assigning `rr->RRSet = (uintptr_t)request->sd`).
@@ -53,6 +55,7 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
           | {:update_record, term(), pos_integer()}
           | {:update_service_txt, term()}
           | {:remove_record, term()}
+          | :ambiguous
           | nil
 
   @type op_entry :: %{
@@ -510,10 +513,16 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
                   kind: :add_record
                 }
 
+                next_mutation =
+                  case service_op.last_mutation do
+                    nil -> {:add_record, rec_ref, reg_index}
+                    _other -> :ambiguous
+                  end
+
                 updated_op = %{
                   service_op
                   | children: [{reg_index, rec_ref} | service_op.children],
-                    last_mutation: {:add_record, rec_ref, reg_index}
+                    last_mutation: next_mutation
                 }
 
                 next = %{
@@ -549,7 +558,14 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
                Header.ipc_flag_noerrsd()
              ) do
           {:ok, frame} ->
-            updated_op = %{service_op | last_mutation: {:update_service_txt, service_ref}}
+            next_mutation =
+              case service_op.last_mutation do
+                nil -> {:update_service_txt, service_ref}
+                {:update_service_txt, ^service_ref} -> {:update_service_txt, service_ref}
+                _other -> :ambiguous
+              end
+
+            updated_op = %{service_op | last_mutation: next_mutation}
             next = %{mux | operations: Map.put(mux.operations, service_ctx, updated_op)}
             {next, [{:send, frame}]}
 
@@ -733,8 +749,14 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
           %{op | last_mutation: {:update_record, rec_ref, next_count}}
         )
 
-      {:ok, op} ->
+      {:ok, %{last_mutation: nil} = op} ->
         Map.put(operations, owner_ctx, %{op | last_mutation: {:update_record, rec_ref, 1}})
+
+      {:ok, %{last_mutation: {:add_record, ^rec_ref, _reg_index}} = op} ->
+        Map.put(operations, owner_ctx, %{op | last_mutation: {:update_record, rec_ref, 1}})
+
+      {:ok, op} ->
+        Map.put(operations, owner_ctx, %{op | last_mutation: :ambiguous})
 
       :error ->
         operations
@@ -743,11 +765,19 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
 
   defp remove_child_from_service(operations, owner_ctx, reg_index, ref) do
     case Map.fetch(operations, owner_ctx) do
-      {:ok, %{children: children} = op} ->
+      {:ok, %{children: children, last_mutation: prev} = op} ->
+        next_mutation =
+          case prev do
+            nil -> {:remove_record, ref}
+            {:add_record, ^ref, _idx} -> {:remove_record, ref}
+            {:remove_record, ^ref} -> {:remove_record, ref}
+            _other -> :ambiguous
+          end
+
         updated = %{
           op
           | children: delete_child(children, reg_index),
-            last_mutation: {:remove_record, ref}
+            last_mutation: next_mutation
         }
 
         Map.put(operations, owner_ctx, updated)
@@ -902,6 +932,9 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
         updated_op = %{op | last_mutation: nil}
         next = %{mux | operations: Map.put(mux.operations, service_ctx, updated_op)}
         {next, [{:deliver, target_ref, {:error, reason}}]}
+
+      :ambiguous ->
+        {mux, [{:deliver, op.ref, {:error, reason}}]}
 
       nil ->
         {mux, [{:deliver, op.ref, {:error, reason}}]}

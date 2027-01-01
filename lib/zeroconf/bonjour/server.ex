@@ -224,12 +224,16 @@ defmodule Zeroconf.Bonjour.Server do
       cancellation or disconnect.
     * For service-attached `add_record` handles (which share the parent
       service's `client_context` and `:owner`, enforced by `add_record/5`),
-      consecutive updates on the same child track a bounded attribution count
-      (up to 64) to deliver errors as `{:bonjour, rec_ref, {:error, reason}}`.
-      Errors from interleaved service/child mutations or additional late errors
-      after child cancellation fall back to
-      `{:bonjour, service_ref, {:error, reason}}` on the same owner process
-      because `mDNSResponder` omits `reg_index` in `async_error_op` replies.
+      consecutive updates targeting the same uncontended child track a bounded
+      attribution count (up to 64) to deliver errors as
+      `{:bonjour, rec_ref, {:error, reason}}`. Once mutations on distinct
+      targets on the same service interleave (for example updating child A then
+      updating or adding child B, or mixing child mutations with
+      `update_service_txt/5`), `Zeroconf.Bonjour.Machine.Mux` marks the
+      service's mutation state `:ambiguous` and routes subsequent daemon errors
+      to `{:bonjour, service_ref, {:error, reason}}` on the same owner without
+      removing or invalidating any child record, because `mDNSResponder` omits
+      `reg_index` in `async_error_op` replies and sends no success acks.
   """
   @spec update_record(GenServer.server(), reference(), map(), timeout()) ::
           :ok | {:error, term()}
