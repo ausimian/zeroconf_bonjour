@@ -722,7 +722,7 @@ defmodule Zeroconf.Bonjour do
         handles: Map.put(state.handles, ref, :service)
     }
 
-    {:ok, [{:pending_reply, ref, {:ok, ref, service}}], next_state}
+    {:ok, [{:pending_reply, ref, {:service_registered, ref, service}}], next_state}
   end
 
   defp handle_pending_bonjour(
@@ -750,7 +750,7 @@ defmodule Zeroconf.Bonjour do
         handles: Map.put(state.handles, ref, :record)
     }
 
-    {:ok, [{:pending_reply, ref, {:ok, ref}}], next_state}
+    {:ok, [{:pending_reply, ref, {:handle, ref}}], next_state}
   end
 
   defp handle_pending_bonjour(
@@ -819,7 +819,13 @@ defmodule Zeroconf.Bonjour do
        ) do
     if add_flag?(flags) do
       safe_cancel(state.server, ref)
-      result = decode_wire_domain_name(rdata)
+
+      result =
+        case decode_wire_domain_name(rdata) do
+          {:ok, hostname} -> {:value, hostname}
+          {:error, %Error{} = err} -> {:error, err}
+        end
+
       {:ok, [{:pending_reply, ref, result}], %{state | pending: Map.delete(state.pending, ref)}}
     else
       {:ok, [], state}
@@ -866,7 +872,7 @@ defmodule Zeroconf.Bonjour do
           interface_index: reply.interface_index
         }
 
-        {:ok, service}
+        {:value, service}
 
       {:error, %Error{} = err} ->
         {:error, err}
