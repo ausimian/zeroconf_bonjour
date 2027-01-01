@@ -3,7 +3,30 @@ defmodule Zeroconf.Bonjour do
   macOS `mDNSResponder` Unix domain socket backend for `Zeroconf`,
   communicating directly with `/var/run/mDNSResponder` using Erlang's
   `:socket`.
+
+  Implements `@behaviour Zeroconf.Backend`, including the optional
+  `c:Zeroconf.Backend.reconfirm_record/2` callback over a synchronous one-shot
+  socket.
+
+  ## Backend Options (`:backend_opts`)
+
+    * `:path` — Unix domain socket path (defaults to `DNSSD_UDS_PATH` or
+      `"/var/run/mDNSResponder"`).
+    * `:transport` — module implementing `Zeroconf.Bonjour.Transport` (defaults
+      to `Zeroconf.Bonjour.Transport.Socket`).
+    * `:transport_opts` — keyword options forwarded to `transport.connect/1`.
+    * `:connect_timeout` — initial handshake timeout in milliseconds (default
+      `5_000`).
+    * `:register_timeout` — timeout awaiting `reg_service_reply` /
+      `reg_record_reply` in milliseconds (default `4_000`, leaving a 1s grace
+      margin below `Zeroconf.Server`'s default `5_000` ms call timeout).
+    * `:reconfirm_timeout` — timeout awaiting the 4-byte `mStatus` sync ack on
+      one-shot `reconfirm_record` sockets in milliseconds (default `4_000`,
+      leaving a 1s grace margin below `Zeroconf.Server`'s default `5_000` ms
+      call timeout).
   """
+
+  @behaviour Zeroconf.Backend
 
   use Zeroconf.Bonjour.Boundary,
     top_level?: true,
@@ -15,4 +38,1095 @@ defmodule Zeroconf.Bonjour do
       Zeroconf.Bonjour.Transport.Socket
     ],
     exports: :all
+
+  import Bitwise, only: [band: 2, bor: 2, bsr: 2]
+
+  alias Zeroconf.Bonjour.Server
+  alias Zeroconf.Bonjour.Transport.Socket
+  alias Zeroconf.Bonjour.Wire.Frame
+  alias Zeroconf.Codec.{DnsName, Rdata, Txt}
+  alias Zeroconf.{Error, Instance, Record, Service}
+
+  @default_connect_timeout 5_000
+  @default_register_timeout 4_000
+  @default_reconfirm_timeout 4_000
+  @default_resolve_timeout 5_000
+  @default_ttl 120
+  @zero_context <<0, 0, 0, 0, 0, 0, 0, 0>>
+  @service_types_regtype "_services._dns-sd._udp"
+
+  @type handle_kind ::
+          :service
+          | :record
+          | :browse_services
+          | :browse_service_types
+          | :browse_domains
+          | :watch_record
+          | {:watch_host, :any | :inet | :inet6}
+
+  @type t :: %__MODULE__{
+          server: pid(),
+          server_mon: reference(),
+          transport: module(),
+          transport_opts: keyword(),
+          connect_timeout: timeout(),
+          register_timeout: timeout(),
+          reconfirm_timeout: timeout(),
+          handles: %{optional(reference()) => handle_kind()}
+        }
+
+  defstruct [
+    :server,
+    :server_mon,
+    :transport,
+    transport_opts: [],
+    connect_timeout: @default_connect_timeout,
+    register_timeout: @default_register_timeout,
+    reconfirm_timeout: @default_reconfirm_timeout,
+    handles: %{}
+  ]
+
+  # ---------------------------------------------------------------------------
+  # Zeroconf.Backend callbacks
+  # ---------------------------------------------------------------------------
+
+  @impl Zeroconf.Backend
+  def init(opts) do
+    case parse_init_opts(opts) do
+      {:ok, parsed} -> start_and_connect(parsed)
+      {:error, %Error{} = err} -> {:error, err}
+    end
+  end
+
+  defp parse_init_opts(opts) do
+    with :ok <- validate_keyword(opts, :opts),
+         {:ok, transport} <- validate_transport(Keyword.get(opts, :transport, Socket)),
+         {:ok, base_transport_opts} <-
+           validate_transport_opts(Keyword.get(opts, :transport_opts, [])),
+         {:ok, path} <- validate_optional_path(Keyword.fetch(opts, :path)),
+         {:ok, connect_timeout} <-
+           validate_timeout(
+             Keyword.get(opts, :connect_timeout, @default_connect_timeout),
+             :connect_timeout
+           ),
+         {:ok, register_timeout} <-
+           validate_timeout(
+             Keyword.get(opts, :register_timeout, @default_register_timeout),
+             :register_timeout
+           ),
+         {:ok, reconfirm_timeout} <-
+           validate_timeout(
+             Keyword.get(opts, :reconfirm_timeout, @default_reconfirm_timeout),
+             :reconfirm_timeout
+           ) do
+      transport_opts =
+        base_transport_opts
+        |> maybe_put_new(:path, path)
+        |> Keyword.put_new(:connect_timeout, connect_timeout)
+
+      {:ok,
+       %{
+         transport: transport,
+         transport_opts: transport_opts,
+         connect_timeout: connect_timeout,
+         register_timeout: register_timeout,
+         reconfirm_timeout: reconfirm_timeout
+       }}
+    end
+  end
+
+  defp start_and_connect(parsed) do
+    case Server.start_link(
+           transport: parsed.transport,
+           transport_opts: parsed.transport_opts,
+           notify: self()
+         ) do
+      {:ok, server} ->
+        mon = Process.monitor(server)
+
+        case safe_connect(server, parsed.connect_timeout) do
+          :ok ->
+            {:ok,
+             %__MODULE__{
+               server: server,
+               server_mon: mon,
+               transport: parsed.transport,
+               transport_opts: parsed.transport_opts,
+               connect_timeout: parsed.connect_timeout,
+               register_timeout: parsed.register_timeout,
+               reconfirm_timeout: parsed.reconfirm_timeout,
+               handles: %{}
+             }}
+
+          {:error, reason} ->
+            cleanup_failed_server(server, mon)
+            {:error, init_connect_error(reason)}
+        end
+
+      {:error, reason} ->
+        {:error, Error.new(:invalid_option, reason)}
+    end
+  end
+
+  defp init_connect_error({:invalid_option, detail}), do: Error.new(:invalid_option, detail)
+  defp init_connect_error(:timeout), do: Error.new(:timeout, :connect)
+  defp init_connect_error(reason), do: Error.new(:disconnected, reason)
+
+  @impl Zeroconf.Backend
+  def register_service(opts, %__MODULE__{} = state) do
+    name = Keyword.fetch!(opts, :name)
+    type = Keyword.fetch!(opts, :type)
+    port = Keyword.fetch!(opts, :port)
+    txt = Keyword.get(opts, :txt, [])
+    subtypes = Keyword.get(opts, :subtypes, [])
+    domain = Keyword.get(opts, :domain, "local")
+    host = Keyword.get(opts, :host, nil)
+    interface_index = Keyword.get(opts, :interface_index, 0)
+    auto_rename = Keyword.get(opts, :auto_rename, false)
+
+    case Txt.encode(txt) do
+      {:ok, txt_wire} ->
+        params = %{
+          flags: if(auto_rename, do: 0, else: Frame.flag_no_auto_rename()),
+          interface_index: interface_index,
+          name: name,
+          regtype: build_regtype(type, subtypes),
+          domain: domain,
+          host: host || "",
+          port: port,
+          txt_record: txt_wire
+        }
+
+        open_and_await_service(params, opts, state)
+
+      {:error, %Error{} = err} ->
+        {:error, err, state}
+    end
+  end
+
+  defp open_and_await_service(params, opts, state) do
+    deadline = deadline_for(state.register_timeout)
+
+    case safe_call(fn ->
+           Server.open(state.server, {:reg_service, params}, [], remaining_ms(deadline))
+         end) do
+      {:ok, ref} -> await_service_registration(ref, opts, deadline, state)
+      {:error, reason} -> {:error, to_publish_error(reason), state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def update_service_txt(handle, txt, %__MODULE__{} = state) do
+    case Map.fetch(state.handles, handle) do
+      {:ok, :service} ->
+        encode_and_update_service_txt(handle, txt, state)
+
+      {:ok, _other_kind} ->
+        {:error, Error.new(:invalid_state, :not_a_service), state}
+
+      :error ->
+        {:error, Error.new(:not_found, handle), state}
+    end
+  end
+
+  defp encode_and_update_service_txt(handle, txt, state) do
+    case Txt.encode(txt) do
+      {:ok, txt_wire} -> send_service_txt_update(handle, txt_wire, state)
+      {:error, %Error{} = err} -> {:error, err, state}
+    end
+  end
+
+  defp send_service_txt_update(handle, txt_wire, state) do
+    case safe_call(fn -> Server.update_service_txt(state.server, handle, txt_wire, 0) end) do
+      :ok -> {:ok, state}
+      {:error, reason} -> {:error, to_error(reason), state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def register_alias(hostname, ip, opts, %__MODULE__{} = state) do
+    interface_index = Keyword.get(opts, :interface_index, 0)
+    ttl = Keyword.get(opts, :ttl, @default_ttl)
+    shared = Keyword.get(opts, :shared, false)
+
+    case Rdata.encode_ip(ip) do
+      {:ok, rr_type_atom, rdata} ->
+        params = %{
+          flags: record_scope_flag(shared),
+          interface_index: interface_index,
+          fullname: hostname,
+          rr_type: rr_type_to_int(rr_type_atom),
+          rr_class: Frame.class_in(),
+          rdata: rdata,
+          ttl: ttl
+        }
+
+        do_register_record(params, state)
+
+      {:error, %Error{} = err} ->
+        {:error, err, state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def register_record(%Record{} = record, opts, %__MODULE__{} = state) do
+    shared = Keyword.get(opts, :shared, false)
+
+    params = %{
+      flags: record_scope_flag(shared),
+      interface_index: record.interface_index,
+      fullname: record.name,
+      rr_type: rr_type_to_int(record.type),
+      rr_class: rr_class_to_int(record.class),
+      rdata: record.rdata,
+      ttl: record.ttl
+    }
+
+    do_register_record(params, state)
+  end
+
+  @impl Zeroconf.Backend
+  def update_record(handle, rdata, opts, %__MODULE__{} = state) do
+    case Map.fetch(state.handles, handle) do
+      {:ok, :record} ->
+        send_record_update(handle, rdata, opts, state)
+
+      {:ok, _other_kind} ->
+        {:error, Error.new(:invalid_state, :not_a_record), state}
+
+      :error ->
+        {:error, Error.new(:not_found, handle), state}
+    end
+  end
+
+  defp send_record_update(handle, rdata, opts, state) do
+    ttl = Keyword.get(opts, :ttl, @default_ttl)
+    params = %{flags: 0, rdata: rdata, ttl: ttl}
+
+    case safe_call(fn -> Server.update_record(state.server, handle, params) end) do
+      :ok -> {:ok, state}
+      {:error, reason} -> {:error, to_error(reason), state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def browse_services(type, opts, %__MODULE__{} = state) do
+    domain = Keyword.get(opts, :domain, "local")
+    interface_index = Keyword.get(opts, :interface_index, 0)
+
+    req =
+      {:browse,
+       %{
+         flags: 0,
+         interface_index: interface_index,
+         regtype: trim_trailing_dot(type),
+         domain: domain
+       }}
+
+    open_watch(req, :browse_services, state)
+  end
+
+  @impl Zeroconf.Backend
+  def browse_service_types(opts, %__MODULE__{} = state) do
+    domain = Keyword.get(opts, :domain, "local")
+    interface_index = Keyword.get(opts, :interface_index, 0)
+
+    req =
+      {:browse,
+       %{
+         flags: 0,
+         interface_index: interface_index,
+         regtype: @service_types_regtype,
+         domain: domain
+       }}
+
+    open_watch(req, :browse_service_types, state)
+  end
+
+  @impl Zeroconf.Backend
+  def browse_domains(opts, %__MODULE__{} = state) do
+    domain_type = Keyword.get(opts, :type, :browse)
+    interface_index = Keyword.get(opts, :interface_index, 0)
+
+    flags =
+      case domain_type do
+        :browse -> Frame.flag_browse_domains()
+        :register -> Frame.flag_registration_domains()
+      end
+
+    req = {:enumeration, %{flags: flags, interface_index: interface_index}}
+    open_watch(req, :browse_domains, state)
+  end
+
+  @impl Zeroconf.Backend
+  def watch_record(name, rr_type, opts, %__MODULE__{} = state) do
+    rr_class = Keyword.get(opts, :class, :in)
+    interface_index = Keyword.get(opts, :interface_index, 0)
+
+    req =
+      {:query,
+       %{
+         flags: 0,
+         interface_index: interface_index,
+         name: name,
+         rr_type: rr_type_to_int(rr_type),
+         rr_class: rr_class_to_int(rr_class)
+       }}
+
+    open_watch(req, :watch_record, state)
+  end
+
+  @impl Zeroconf.Backend
+  def watch_host(hostname, opts, %__MODULE__{} = state) do
+    family = Keyword.get(opts, :family, :any)
+    interface_index = Keyword.get(opts, :interface_index, 0)
+
+    req =
+      {:addrinfo,
+       %{
+         flags: 0,
+         interface_index: interface_index,
+         protocol: family_to_protocol(family),
+         hostname: hostname
+       }}
+
+    open_watch(req, {:watch_host, family}, state)
+  end
+
+  @impl Zeroconf.Backend
+  def resolve_service_meta(%Instance{} = instance, opts, %__MODULE__{} = state) do
+    timeout = Keyword.get(opts, :timeout, @default_resolve_timeout)
+    deadline = deadline_for(timeout)
+
+    req =
+      {:resolve,
+       %{
+         flags: 0,
+         interface_index: instance.interface_index,
+         name: instance.name,
+         regtype: trim_trailing_dot(instance.type),
+         domain: instance.domain
+       }}
+
+    case safe_call(fn -> Server.open(state.server, req, [], remaining_ms(deadline)) end) do
+      {:ok, ref} ->
+        await_resolve_service(ref, instance, deadline, state)
+
+      {:error, reason} ->
+        {:error, to_error(reason), state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def resolve_address(ip, opts, %__MODULE__{} = state) do
+    timeout = Keyword.get(opts, :timeout, @default_resolve_timeout)
+    interface_index = Keyword.get(opts, :interface_index, 0)
+
+    case ip_to_arpa(ip) do
+      {:ok, arpa_name} ->
+        open_and_await_ptr(arpa_name, interface_index, deadline_for(timeout), state)
+
+      {:error, %Error{} = err} ->
+        {:error, err, state}
+    end
+  end
+
+  defp open_and_await_ptr(arpa_name, interface_index, deadline, state) do
+    req =
+      {:query,
+       %{
+         flags: 0,
+         interface_index: interface_index,
+         name: arpa_name,
+         rr_type: Frame.type_ptr(),
+         rr_class: Frame.class_in()
+       }}
+
+    case safe_call(fn -> Server.open(state.server, req, [], remaining_ms(deadline)) end) do
+      {:ok, ref} -> await_resolve_address(ref, deadline, state)
+      {:error, reason} -> {:error, to_error(reason), state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def reconfirm_record(%Record{} = record, %__MODULE__{} = state) do
+    params = %{
+      flags: 0,
+      interface_index: record.interface_index,
+      fullname: record.name,
+      rr_type: rr_type_to_int(record.type),
+      rr_class: rr_class_to_int(record.class),
+      rdata: record.rdata
+    }
+
+    case Frame.encode_request({:reconfirm_record, params}, @zero_context, 0, 0) do
+      {:ok, frame} ->
+        send_oneshot_reconfirm(frame, state)
+
+      {:error, reason} ->
+        {:error, to_error(reason), state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def cancel(handle, %__MODULE__{} = state) do
+    safe_cancel(state.server, handle)
+    flush_bonjour_ref(handle)
+    {:ok, %{state | handles: Map.delete(state.handles, handle)}}
+  end
+
+  @impl Zeroconf.Backend
+  def handle_info({:bonjour, ref, {:error, :closed}}, %__MODULE__{} = state) do
+    case Map.pop(state.handles, ref) do
+      {nil, _handles} ->
+        {:ok, [], state}
+
+      {_kind, next_handles} ->
+        event = {:event, ref, {:error, Error.new(:disconnected, :closed)}}
+        {:ok, [event], %{state | handles: next_handles}}
+    end
+  end
+
+  def handle_info({:bonjour, ref, payload}, %__MODULE__{} = state) do
+    case Map.fetch(state.handles, ref) do
+      {:ok, kind} ->
+        events = translate_event(ref, kind, payload)
+        {:ok, events, state}
+
+      :error ->
+        {:ok, [], state}
+    end
+  end
+
+  def handle_info({:bonjour_closed, server, reason}, %__MODULE__{server: server} = state) do
+    disconnect_stop(reason, state)
+  end
+
+  def handle_info(
+        {:DOWN, mon, :process, server, reason},
+        %__MODULE__{server: server, server_mon: mon} = state
+      ) do
+    disconnect_stop(reason, state)
+  end
+
+  def handle_info({:EXIT, server, reason}, %__MODULE__{server: server} = state) do
+    disconnect_stop(reason, state)
+  end
+
+  def handle_info(_msg, %__MODULE__{} = state) do
+    {:ok, [], state}
+  end
+
+  @impl Zeroconf.Backend
+  def terminate(_reason, %__MODULE__{server: server, server_mon: mon}) do
+    if is_reference(mon) do
+      Process.demonitor(mon, [:flush])
+    end
+
+    if is_pid(server) do
+      try do
+        Server.stop(server)
+      catch
+        :exit, _reason -> :ok
+      end
+    end
+
+    :ok
+  end
+
+  # ---------------------------------------------------------------------------
+  # Synchronous wait & one-shot helpers
+  # ---------------------------------------------------------------------------
+
+  defp open_watch(req, kind, state) do
+    case safe_call(fn -> Server.open(state.server, req) end) do
+      {:ok, ref} ->
+        {:ok, ref, %{state | handles: Map.put(state.handles, ref, kind)}}
+
+      {:error, reason} ->
+        {:error, to_error(reason), state}
+    end
+  end
+
+  defp do_register_record(params, state) do
+    deadline = deadline_for(state.register_timeout)
+
+    case safe_call(fn ->
+           Server.register_record(state.server, params, [], remaining_ms(deadline))
+         end) do
+      {:ok, ref} ->
+        await_record_registration(ref, deadline, state)
+
+      {:error, reason} ->
+        {:error, to_publish_error(reason), state}
+    end
+  end
+
+  defp await_service_registration(ref, opts, deadline, %__MODULE__{} = state) do
+    server = state.server
+    mon = state.server_mon
+    requested_ifi = Keyword.get(opts, :interface_index, 0)
+
+    receive do
+      {:bonjour, ^ref, {:reg_service_reply, reply}} ->
+        # mDNSResponder sets interfaceIndex = 0 in reg_service_reply_op even
+        # when the registration was scoped to a specific interface.
+        confirmed_ifi =
+          if reply.interface_index == 0, do: requested_ifi, else: reply.interface_index
+
+        service = %Service{
+          name: reply.name,
+          type: trim_trailing_dot(reply.regtype),
+          domain: trim_trailing_dot(reply.domain),
+          subtypes: Keyword.get(opts, :subtypes, []),
+          host: normalize_optional_host(Keyword.get(opts, :host, nil)),
+          port: Keyword.fetch!(opts, :port),
+          txt: Keyword.get(opts, :txt, []),
+          addresses: [],
+          interface_index: confirmed_ifi
+        }
+
+        next_state = %{state | handles: Map.put(state.handles, ref, :service)}
+        {:ok, ref, service, next_state}
+
+      {:bonjour, ^ref, {:error, reason}} ->
+        {:error, to_publish_error(reason), state}
+
+      {:DOWN, ^mon, :process, ^server, reason} = down_msg ->
+        send(self(), down_msg)
+        {:error, Error.new(:disconnected, reason), state}
+    after
+      remaining_ms(deadline) ->
+        safe_cancel(server, ref)
+        flush_bonjour_ref(ref)
+        {:error, Error.new(:timeout, :register_service), state}
+    end
+  end
+
+  defp await_record_registration(ref, deadline, %__MODULE__{} = state) do
+    server = state.server
+    mon = state.server_mon
+
+    receive do
+      {:bonjour, ^ref, {:reg_record_reply, %{error: 0}}} ->
+        next_state = %{state | handles: Map.put(state.handles, ref, :record)}
+        {:ok, ref, next_state}
+
+      {:bonjour, ^ref, {:error, reason}} ->
+        {:error, to_publish_error(reason), state}
+
+      {:DOWN, ^mon, :process, ^server, reason} = down_msg ->
+        send(self(), down_msg)
+        {:error, Error.new(:disconnected, reason), state}
+    after
+      remaining_ms(deadline) ->
+        safe_cancel(server, ref)
+        flush_bonjour_ref(ref)
+        {:error, Error.new(:timeout, :register_record), state}
+    end
+  end
+
+  defp await_resolve_service(ref, instance, deadline, %__MODULE__{} = state) do
+    server = state.server
+    mon = state.server_mon
+    remaining = remaining_ms(deadline)
+
+    receive do
+      {:bonjour, ^ref, {:resolve_reply, reply}} ->
+        safe_cancel(server, ref)
+        flush_bonjour_ref(ref)
+
+        case Txt.decode(reply.txt_record) do
+          {:ok, txt} ->
+            service = %Service{
+              name: instance.name,
+              type: trim_trailing_dot(instance.type),
+              domain: trim_trailing_dot(instance.domain),
+              subtypes: [],
+              host: normalize_optional_host(reply.target),
+              port: reply.port,
+              txt: txt,
+              addresses: [],
+              interface_index: reply.interface_index
+            }
+
+            {:ok, service, state}
+
+          {:error, %Error{} = err} ->
+            {:error, err, state}
+        end
+
+      {:bonjour, ^ref, {:error, reason}} ->
+        safe_cancel(server, ref)
+        flush_bonjour_ref(ref)
+        {:error, to_error(reason), state}
+
+      {:DOWN, ^mon, :process, ^server, reason} = down_msg ->
+        send(self(), down_msg)
+        {:error, Error.new(:disconnected, reason), state}
+    after
+      remaining ->
+        safe_cancel(server, ref)
+        flush_bonjour_ref(ref)
+        {:error, Error.new(:timeout, :resolve_service), state}
+    end
+  end
+
+  defp await_resolve_address(ref, deadline, %__MODULE__{} = state) do
+    server = state.server
+    mon = state.server_mon
+    remaining = remaining_ms(deadline)
+
+    receive do
+      {:bonjour, ^ref, {:query_reply, %{flags: flags, rr_type: 12, rdata: rdata}}} ->
+        if add_flag?(flags) do
+          safe_cancel(server, ref)
+          flush_bonjour_ref(ref)
+
+          case decode_wire_domain_name(rdata) do
+            {:ok, hostname} -> {:ok, hostname, state}
+            {:error, %Error{} = err} -> {:error, err, state}
+          end
+        else
+          await_resolve_address(ref, deadline, state)
+        end
+
+      {:bonjour, ^ref, {:query_reply, _other}} ->
+        await_resolve_address(ref, deadline, state)
+
+      {:bonjour, ^ref, {:error, reason}} ->
+        safe_cancel(server, ref)
+        flush_bonjour_ref(ref)
+        {:error, to_error(reason), state}
+
+      {:DOWN, ^mon, :process, ^server, reason} = down_msg ->
+        send(self(), down_msg)
+        {:error, Error.new(:disconnected, reason), state}
+    after
+      remaining ->
+        safe_cancel(server, ref)
+        flush_bonjour_ref(ref)
+        {:error, Error.new(:timeout, :resolve_address), state}
+    end
+  end
+
+  defp send_oneshot_reconfirm(frame, %__MODULE__{} = state) do
+    transport = state.transport
+    deadline = deadline_for(state.reconfirm_timeout)
+    connect_opts = Keyword.put(state.transport_opts, :connect_timeout, remaining_ms(deadline))
+
+    case transport.connect(connect_opts) do
+      {:ok, sock} ->
+        send_and_recv_reconfirm(transport, sock, frame, deadline, state)
+
+      {:error, :timeout} ->
+        {:error, Error.new(:timeout, :reconfirm_record), state}
+
+      {:error, {:invalid_option, detail}} ->
+        {:error, Error.new(:invalid_option, detail), state}
+
+      {:error, reason} ->
+        {:error, Error.new(:disconnected, reason), state}
+    end
+  end
+
+  defp send_and_recv_reconfirm(transport, sock, frame, deadline, state) do
+    with :ok <- transport.send(sock, frame),
+         {:ok, <<status::signed-big-32>>} <- recv_exact(transport, sock, 4, deadline, <<>>) do
+      if status == 0 do
+        {:ok, state}
+      else
+        {:error, to_error(Frame.error_reason(status)), state}
+      end
+    else
+      {:error, reason} -> {:error, to_error(reason), state}
+    end
+  after
+    :ok = transport.close(sock)
+  end
+
+  defp recv_exact(_transport, _sock, 0, _deadline, acc), do: {:ok, acc}
+
+  defp recv_exact(transport, sock, needed, deadline, acc) do
+    case transport.recv(sock, needed, remaining_ms(deadline)) do
+      {:ok, chunk} when is_binary(chunk) and byte_size(chunk) > 0 ->
+        next_acc = <<acc::binary, chunk::binary>>
+
+        if byte_size(chunk) >= needed do
+          <<exact::binary-size(byte_size(acc) + needed), _rest::binary>> = next_acc
+          {:ok, exact}
+        else
+          recv_exact(transport, sock, needed - byte_size(chunk), deadline, next_acc)
+        end
+
+      {:ok, <<>>} ->
+        {:error, :closed}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Event translation
+  # ---------------------------------------------------------------------------
+
+  defp translate_event(ref, _kind, {:error, reason}) do
+    [{:event, ref, {:error, to_error(reason)}}]
+  end
+
+  defp translate_event(ref, :browse_services, {:browse_reply, reply}) do
+    instance = %Instance{
+      name: reply.name,
+      type: trim_trailing_dot(reply.regtype),
+      domain: trim_trailing_dot(reply.domain),
+      interface_index: reply.interface_index
+    }
+
+    event =
+      if add_flag?(reply.flags),
+        do: {:service_added, instance},
+        else: {:service_removed, instance}
+
+    maybe_with_all_for_now(ref, event, reply.flags)
+  end
+
+  defp translate_event(ref, :browse_service_types, {:browse_reply, reply}) do
+    {svc_type, svc_domain} = parse_service_type_reply(reply.name, reply.regtype, reply.domain)
+
+    event =
+      if add_flag?(reply.flags),
+        do: {:service_type_added, svc_type, svc_domain, reply.interface_index},
+        else: {:service_type_removed, svc_type, svc_domain, reply.interface_index}
+
+    maybe_with_all_for_now(ref, event, reply.flags)
+  end
+
+  defp translate_event(ref, :browse_domains, {:enumeration_reply, reply}) do
+    domain = trim_trailing_dot(reply.domain)
+
+    event =
+      if add_flag?(reply.flags),
+        do: {:domain_added, domain, reply.interface_index},
+        else: {:domain_removed, domain, reply.interface_index}
+
+    maybe_with_all_for_now(ref, event, reply.flags)
+  end
+
+  defp translate_event(ref, :watch_record, {:query_reply, reply}) do
+    record = %Record{
+      name: trim_trailing_dot(reply.name),
+      type: int_to_rr_type(reply.rr_type),
+      class: int_to_rr_class(reply.rr_class),
+      rdata: reply.rdata,
+      ttl: reply.ttl,
+      interface_index: reply.interface_index
+    }
+
+    event =
+      if add_flag?(reply.flags),
+        do: {:record_added, record},
+        else: {:record_removed, record}
+
+    maybe_with_all_for_now(ref, event, reply.flags)
+  end
+
+  defp translate_event(ref, {:watch_host, family}, {:addrinfo, reply}) do
+    if matches_family?(reply.address, family) do
+      event =
+        if add_flag?(reply.flags),
+          do: {:address_added, reply.address, reply.interface_index},
+          else: {:address_removed, reply.address, reply.interface_index}
+
+      maybe_with_all_for_now(ref, event, reply.flags)
+    else
+      []
+    end
+  end
+
+  defp translate_event(_ref, _kind, _payload), do: []
+
+  defp maybe_with_all_for_now(ref, event, flags) do
+    if more_coming?(flags) do
+      [{:event, ref, event}]
+    else
+      [{:event, ref, event}, {:event, ref, :all_for_now}]
+    end
+  end
+
+  defp disconnect_stop(reason, %__MODULE__{handles: handles} = state) do
+    err = Error.new(:disconnected, reason)
+
+    events =
+      handles
+      |> Map.keys()
+      |> Enum.map(&{:event, &1, {:error, err}})
+
+    {:stop, {:disconnected, reason}, events, %{state | handles: %{}}}
+  end
+
+  # ---------------------------------------------------------------------------
+  # Init option validation helpers
+  # ---------------------------------------------------------------------------
+
+  defp validate_keyword(opts, key) do
+    if Keyword.keyword?(opts), do: :ok, else: {:error, Error.new(:invalid_option, {key, opts})}
+  end
+
+  defp validate_transport(mod) when is_atom(mod) and not is_nil(mod), do: {:ok, mod}
+  defp validate_transport(other), do: {:error, Error.new(:invalid_option, {:transport, other})}
+
+  defp validate_transport_opts(opts) do
+    if Keyword.keyword?(opts),
+      do: {:ok, opts},
+      else: {:error, Error.new(:invalid_option, {:transport_opts, opts})}
+  end
+
+  defp validate_optional_path(:error), do: {:ok, nil}
+  defp validate_optional_path({:ok, nil}), do: {:ok, nil}
+
+  defp validate_optional_path({:ok, path}) when is_binary(path) and byte_size(path) > 0 do
+    if Frame.nul_free?(path),
+      do: {:ok, path},
+      else: {:error, Error.new(:invalid_option, {:path, path})}
+  end
+
+  defp validate_optional_path({:ok, other}) do
+    {:error, Error.new(:invalid_option, {:path, other})}
+  end
+
+  defp validate_timeout(:infinity, _key), do: {:ok, :infinity}
+  defp validate_timeout(ms, _key) when is_integer(ms) and ms >= 0, do: {:ok, ms}
+  defp validate_timeout(other, key), do: {:error, Error.new(:invalid_option, {key, other})}
+
+  defp maybe_put_new(opts, _key, nil), do: opts
+  defp maybe_put_new(opts, key, value), do: Keyword.put_new(opts, key, value)
+
+  # ---------------------------------------------------------------------------
+  # DNS / wire conversion helpers
+  # ---------------------------------------------------------------------------
+
+  defp build_regtype(type, []), do: trim_trailing_dot(type)
+
+  defp build_regtype(type, subtypes) do
+    base = trim_trailing_dot(type)
+    Enum.join([base | Enum.map(subtypes, &trim_trailing_dot/1)], ",")
+  end
+
+  defp parse_service_type_reply(name, regtype, domain) do
+    clean_name = trim_trailing_dot(name)
+    clean_regtype = trim_trailing_dot(regtype)
+    clean_domain = trim_trailing_dot(domain)
+
+    case String.split(clean_regtype, ".", parts: 2) do
+      [proto, rest_domain] when rest_domain != "" ->
+        full_domain =
+          if clean_domain == "", do: rest_domain, else: rest_domain <> "." <> clean_domain
+
+        {clean_name <> "." <> proto, full_domain}
+
+      [proto] ->
+        {clean_name <> "." <> proto, clean_domain}
+    end
+  end
+
+  defp ip_to_arpa({a, b, c, d})
+       when a in 0..255 and b in 0..255 and c in 0..255 and d in 0..255 do
+    {:ok, "#{d}.#{c}.#{b}.#{a}.in-addr.arpa."}
+  end
+
+  defp ip_to_arpa({h1, h2, h3, h4, h5, h6, h7, h8})
+       when h1 in 0..0xFFFF and h2 in 0..0xFFFF and h3 in 0..0xFFFF and h4 in 0..0xFFFF and
+              h5 in 0..0xFFFF and h6 in 0..0xFFFF and h7 in 0..0xFFFF and h8 in 0..0xFFFF do
+    nibbles =
+      [h1, h2, h3, h4, h5, h6, h7, h8]
+      |> Enum.flat_map(&u16_to_hex_nibbles/1)
+      |> Enum.reverse()
+      |> Enum.join(".")
+
+    {:ok, nibbles <> ".ip6.arpa."}
+  end
+
+  defp ip_to_arpa(_other), do: {:error, Error.new(:invalid_rdata, :invalid_ip)}
+
+  defp u16_to_hex_nibbles(val) do
+    [
+      hex_nibble(band(bsr(val, 12), 0xF)),
+      hex_nibble(band(bsr(val, 8), 0xF)),
+      hex_nibble(band(bsr(val, 4), 0xF)),
+      hex_nibble(band(val, 0xF))
+    ]
+  end
+
+  defp hex_nibble(n) when n < 10, do: <<?0 + n>>
+  defp hex_nibble(n), do: <<?a + n - 10>>
+
+  @doc false
+  @spec decode_wire_domain_name(binary()) :: {:ok, String.t()} | {:error, Error.t()}
+  def decode_wire_domain_name(bin) when is_binary(bin) do
+    case parse_wire_labels(bin, []) do
+      {:ok, []} -> {:error, Error.new(:invalid_dns_name, :empty_name)}
+      {:ok, labels} -> DnsName.join(labels)
+      {:error, reason} -> {:error, Error.new(:invalid_dns_name, reason)}
+    end
+  end
+
+  def decode_wire_domain_name(_other), do: {:error, Error.new(:invalid_dns_name, :invalid_input)}
+
+  defp parse_wire_labels(<<0>>, acc), do: {:ok, :lists.reverse(acc)}
+  defp parse_wire_labels(<<0, _trailing::binary>>, _acc), do: {:error, :trailing_bytes}
+
+  defp parse_wire_labels(<<len, rest::binary>>, acc)
+       when len >= 1 and len <= 63 and byte_size(rest) >= len do
+    <<label::binary-size(len), tail::binary>> = rest
+    parse_wire_labels(tail, [label | acc])
+  end
+
+  defp parse_wire_labels(_other, _acc), do: {:error, :invalid_wire_domain_name}
+
+  defp record_scope_flag(true), do: Frame.flag_shared()
+  defp record_scope_flag(false), do: Frame.flag_unique()
+
+  defp family_to_protocol(:inet), do: Frame.protocol_ipv4()
+  defp family_to_protocol(:inet6), do: Frame.protocol_ipv6()
+  defp family_to_protocol(:any), do: bor(Frame.protocol_ipv4(), Frame.protocol_ipv6())
+
+  defp matches_family?({_, _, _, _}, :inet), do: true
+  defp matches_family?({_, _, _, _, _, _, _, _}, :inet6), do: true
+  defp matches_family?({_, _, _, _}, :any), do: true
+  defp matches_family?({_, _, _, _, _, _, _, _}, :any), do: true
+  defp matches_family?(_ip, _family), do: false
+
+  defp rr_type_to_int(:a), do: Frame.type_a()
+  defp rr_type_to_int(:aaaa), do: Frame.type_aaaa()
+  defp rr_type_to_int(:txt), do: Frame.type_txt()
+  defp rr_type_to_int(:ptr), do: Frame.type_ptr()
+  defp rr_type_to_int(:srv), do: Frame.type_srv()
+  defp rr_type_to_int(:cname), do: Frame.type_cname()
+  defp rr_type_to_int(int) when is_integer(int), do: int
+
+  defp int_to_rr_type(1), do: :a
+  defp int_to_rr_type(5), do: :cname
+  defp int_to_rr_type(12), do: :ptr
+  defp int_to_rr_type(16), do: :txt
+  defp int_to_rr_type(28), do: :aaaa
+  defp int_to_rr_type(33), do: :srv
+  defp int_to_rr_type(int) when is_integer(int), do: int
+
+  defp rr_class_to_int(:in), do: Frame.class_in()
+  defp rr_class_to_int(int) when is_integer(int), do: int
+
+  defp int_to_rr_class(1), do: :in
+  defp int_to_rr_class(int) when is_integer(int), do: int
+
+  defp add_flag?(flags), do: band(flags, Frame.flag_add()) != 0
+  defp more_coming?(flags), do: band(flags, Frame.flag_more_coming()) != 0
+
+  defp normalize_optional_host(nil), do: nil
+
+  defp normalize_optional_host(host) when is_binary(host) do
+    case trim_trailing_dot(host) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  # Strips at most one unescaped trailing root dot (preceded by an even number
+  # of backslashes), preserving escaped trailing dots such as `foo\.`.
+  defp trim_trailing_dot(str) when is_binary(str) do
+    size = byte_size(str)
+
+    if size > 0 and :binary.at(str, size - 1) == ?. and
+         rem(count_trailing_backslashes(str, size - 2, 0), 2) == 0 do
+      binary_part(str, 0, size - 1)
+    else
+      str
+    end
+  end
+
+  defp count_trailing_backslashes(_bin, idx, acc) when idx < 0, do: acc
+
+  defp count_trailing_backslashes(bin, idx, acc) do
+    if :binary.at(bin, idx) == ?\\ do
+      count_trailing_backslashes(bin, idx - 1, acc + 1)
+    else
+      acc
+    end
+  end
+
+  defp to_publish_error(:collision), do: :collision
+  defp to_publish_error(reason), do: to_error(reason)
+
+  defp to_error(%Error{} = err), do: err
+  defp to_error(:closed), do: Error.new(:disconnected, :closed)
+  defp to_error(:not_connected), do: Error.new(:disconnected, :not_connected)
+  defp to_error(:timeout), do: Error.new(:timeout)
+  defp to_error(:collision), do: Error.new(:collision)
+  defp to_error(:unsupported), do: Error.new(:unsupported)
+  defp to_error(:not_found), do: Error.new(:not_found)
+  defp to_error({:invalid_option, detail}), do: Error.new(:invalid_option, detail)
+  defp to_error(:invalid_escape), do: Error.new(:invalid_dns_name, :invalid_escape)
+  defp to_error(:embedded_nul), do: Error.new(:invalid_dns_name, :embedded_nul)
+  defp to_error(:txt_too_large), do: Error.new(:invalid_txt, :txt_too_large)
+  defp to_error(:rdata_too_large), do: Error.new(:invalid_rdata, :rdata_too_large)
+  defp to_error(:bad_reference), do: Error.new(:invalid_state, :bad_reference)
+  defp to_error(:invalid_state), do: Error.new(:invalid_state)
+  defp to_error(reason), do: Error.new(:daemon_error, reason)
+
+  defp safe_connect(server, timeout) do
+    Server.connect(server, timeout)
+  catch
+    :exit, {:timeout, _} -> {:error, :timeout}
+    :exit, reason -> {:error, reason}
+  end
+
+  defp safe_call(fun) do
+    fun.()
+  catch
+    :exit, {:timeout, _} -> {:error, :timeout}
+    :exit, reason -> {:error, reason}
+  end
+
+  defp safe_cancel(server, ref) do
+    Server.cancel(server, ref)
+    :ok
+  catch
+    :exit, _reason -> :ok
+  end
+
+  defp cleanup_failed_server(server, mon) do
+    Process.demonitor(mon, [:flush])
+
+    try do
+      Server.stop(server)
+    catch
+      :exit, _reason -> :ok
+    end
+
+    receive do
+      {:EXIT, ^server, _reason} -> :ok
+    after
+      0 -> :ok
+    end
+  end
+
+  defp flush_bonjour_ref(ref) do
+    receive do
+      {:bonjour, ^ref, _event} -> flush_bonjour_ref(ref)
+    after
+      0 -> :ok
+    end
+  end
+
+  defp deadline_for(:infinity), do: :infinity
+
+  defp deadline_for(ms) when is_integer(ms) and ms >= 0 do
+    System.monotonic_time(:millisecond) + ms
+  end
+
+  defp remaining_ms(:infinity), do: :infinity
+
+  defp remaining_ms(deadline) do
+    max(deadline - System.monotonic_time(:millisecond), 0)
+  end
 end

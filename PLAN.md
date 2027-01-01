@@ -91,19 +91,20 @@ directly over `/var/run/mDNSResponder` using Erlang's `:socket`.
 
 ---
 
-## Phase 3 — Layer 2 & Layer 3 (`Server`, `:socket` Transport & Backend Facade)
+## Phase 3 — Layer 2 & Layer 3 (`Server`, `:socket` Transport & Backend Facade) (Complete)
 
-1. `Zeroconf.Bonjour.Transport` behaviour seam +
-   `Zeroconf.Bonjour.Transport.Socket` (pure `:socket` over
-   `/var/run/mDNSResponder` / `DNSSD_UDS_PATH`).
-2. `Zeroconf.Bonjour.Server` driving `Machine.Mux` over the injected transport.
-3. `Zeroconf.Bonjour` implementing `@behaviour Zeroconf.Backend` (including
-   optional `reconfirm_record/2`, `kDNSServiceFlagsNoAutoRename` default,
-   `register_alias` via `reg_record_request` `A`/`AAAA`, `browse_service_types`
-   via `_services._dns-sd._udp`, and `resolve_address` via `.arpa` `PTR`
-   query).
-4. Unit tests with fake transport + Lynx `server_law` suite
-   (`server_laws_test.exs`, `layer_dependencies_laws_test.exs`).
+- [x] `Zeroconf.Bonjour.Transport` behaviour seam +
+      `Zeroconf.Bonjour.Transport.Socket` (pure `:socket` over
+      `/var/run/mDNSResponder` / `DNSSD_UDS_PATH`).
+- [x] `Zeroconf.Bonjour.Server` driving `Machine.Mux` over the injected
+      transport.
+- [x] `Zeroconf.Bonjour` implementing `@behaviour Zeroconf.Backend` (including
+      optional `reconfirm_record/2`, `kDNSServiceFlagsNoAutoRename` default,
+      `register_alias` via `reg_record_request` `A`/`AAAA`,
+      `browse_service_types` via `_services._dns-sd._udp`, and
+      `resolve_address` via `.arpa` `PTR` query).
+- [x] Unit tests with fake transport + Lynx `server_law` suite
+      (`server_laws_test.exs`, `layer_dependencies_laws_test.exs`).
 
 ---
 

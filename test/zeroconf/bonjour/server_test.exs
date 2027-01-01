@@ -1,0 +1,552 @@
+defmodule Zeroconf.Bonjour.ServerTest do
+  use ExUnit.Case, async: true
+
+  alias Zeroconf.Bonjour.Server
+  alias Zeroconf.Bonjour.Test.FakeTransport
+  alias Zeroconf.Bonjour.Wire.{Frame, Header}
+
+  defp start_connected_server(opts \\ []) do
+    {:ok, transport} = FakeTransport.start_link()
+    notify = Keyword.get(opts, :notify, self())
+
+    {:ok, server} =
+      Server.start_link(
+        transport: FakeTransport,
+        transport_opts: [endpoint: transport],
+        notify: notify
+      )
+
+    connect_task = Task.async(fn -> Server.connect(server, 2_000) end)
+    {:ok, wire} = FakeTransport.peer_recv(transport, 1, 2_000)
+    {:ok, %Header{op: 1, ipc_flags: 0, datalen: 0}, :connection} = Frame.decode_frame(wire)
+    :ok = FakeTransport.peer_send(transport, 1, <<0, 0, 0, 0>>)
+    :ok = Task.await(connect_task, 2_000)
+
+    {server, transport}
+  end
+
+  describe "handshake and sync ack" do
+    test "handles split 4-byte sync ack and transitions to connected" do
+      {:ok, transport} = FakeTransport.start_link()
+
+      {:ok, server} =
+        Server.start_link(transport: FakeTransport, transport_opts: [endpoint: transport])
+
+      task = Task.async(fn -> Server.connect(server, 2_000) end)
+      assert {:ok, wire} = FakeTransport.peer_recv(transport, 1)
+      assert {:ok, %Header{op: 1, ipc_flags: 0}, :connection} = Frame.decode_frame(wire)
+
+      # Deliver 4-byte sync ack split across two reads.
+      :ok = FakeTransport.peer_send(transport, 1, <<0, 0>>)
+      :ok = FakeTransport.peer_send(transport, 1, <<0, 0>>)
+      assert :ok = Task.await(task, 2_000)
+
+      # Second connect call fails with :invalid_state.
+      assert {:error, :invalid_state} = Server.connect(server)
+      assert :ok = Server.stop(server)
+      assert FakeTransport.conn_closed?(transport, 1)
+    end
+
+    test "returns mapped error and closes socket on non-zero sync ack" do
+      {:ok, transport} = FakeTransport.start_link()
+
+      {:ok, server} =
+        Server.start_link(transport: FakeTransport, transport_opts: [endpoint: transport])
+
+      task = Task.async(fn -> Server.connect(server, 2_000) end)
+      assert {:ok, _wire} = FakeTransport.peer_recv(transport, 1)
+
+      # kDNSServiceErr_ServiceNotRunning (-65563)
+      err = -65_563
+      :ok = FakeTransport.peer_send(transport, 1, <<err::signed-big-32>>)
+      assert {:error, :service_not_running} = Task.await(task, 2_000)
+      assert FakeTransport.conn_closed?(transport, 1)
+
+      # Subsequent connect sees :closed.
+      assert {:error, :closed} = Server.connect(server)
+    end
+
+    test "returns error when transport connect fails or EOF arrives before sync ack" do
+      {:ok, failing_transport} = FakeTransport.start_link(connect_result: {:error, :enoent})
+
+      {:ok, server1} =
+        Server.start_link(
+          transport: FakeTransport,
+          transport_opts: [endpoint: failing_transport],
+          notify: self()
+        )
+
+      assert {:error, :enoent} = Server.connect(server1)
+      assert_receive {:bonjour_closed, ^server1, :enoent}
+
+      {:ok, eof_transport} = FakeTransport.start_link()
+
+      {:ok, server2} =
+        Server.start_link(
+          transport: FakeTransport,
+          transport_opts: [endpoint: eof_transport],
+          notify: self()
+        )
+
+      task = Task.async(fn -> Server.connect(server2, 2_000) end)
+      assert {:ok, _wire} = FakeTransport.peer_recv(eof_transport, 1)
+      :ok = FakeTransport.peer_close(eof_transport, 1)
+      assert {:error, :closed} = Task.await(task, 2_000)
+      assert_receive {:bonjour_closed, ^server2, :closed}
+    end
+
+    test "supports one-shot reconfirm handshake on an idle server" do
+      {:ok, transport} = FakeTransport.start_link()
+
+      {:ok, server} =
+        Server.start_link(transport: FakeTransport, transport_opts: [endpoint: transport])
+
+      params = %{
+        flags: 0,
+        interface_index: 4,
+        fullname: "host.local.",
+        rr_type: 1,
+        rr_class: 1,
+        rdata: <<192, 168, 1, 10>>
+      }
+
+      task = Task.async(fn -> Server.reconfirm(server, params, 2_000) end)
+      assert {:ok, wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 9, ipc_flags: 0}, {:reconfirm_record, decoded}} =
+               Frame.decode_frame(wire)
+
+      assert decoded.fullname == "host.local."
+      :ok = FakeTransport.peer_send(transport, 1, <<0, 0, 0, 0>>)
+      assert :ok = Task.await(task, 2_000)
+      assert FakeTransport.conn_closed?(transport, 1)
+    end
+
+    test "times out stalled connect and reconfirm handshakes server-side and closes socket cleanly" do
+      {:ok, t1} = FakeTransport.start_link()
+
+      {:ok, s1} =
+        Server.start_link(
+          transport: FakeTransport,
+          transport_opts: [endpoint: t1],
+          notify: self()
+        )
+
+      # Peer never replies with 4-byte sync ack -> server-side timer fires before caller grace expires.
+      assert {:error, :timeout} = Server.connect(s1, 40)
+      assert_receive {:bonjour_closed, ^s1, :timeout}, 1_000
+      assert FakeTransport.conn_closed?(t1, 1)
+      assert [opts] = FakeTransport.connect_opts_history(t1)
+      assert Keyword.get(opts, :connect_timeout) == 40
+      assert {:error, :closed} = Server.connect(s1, 40)
+
+      # Stalled reconfirm handshake also times out cleanly without leaking the socket.
+      {:ok, t2} = FakeTransport.start_link()
+
+      {:ok, s2} =
+        Server.start_link(
+          transport: FakeTransport,
+          transport_opts: [endpoint: t2],
+          notify: self()
+        )
+
+      params = %{
+        flags: 0,
+        interface_index: 0,
+        fullname: "host.local.",
+        rr_type: 1,
+        rr_class: 1,
+        rdata: <<127, 0, 0, 1>>
+      }
+
+      assert {:error, :timeout} = Server.reconfirm(s2, params, 40)
+      assert_receive {:bonjour_closed, ^s2, :timeout}, 1_000
+      assert FakeTransport.conn_closed?(t2, 1)
+
+      # Invalid timeouts are rejected cleanly without calling the server.
+      assert {:error, {:invalid_option, {:timeout, -1}}} = Server.connect(s1, -1)
+      assert {:error, {:invalid_option, {:timeout, :bad}}} = Server.reconfirm(s2, params, :bad)
+    end
+
+    test "cleans up late-opened Unique record claim via FIFO cast cancel when caller call times out" do
+      {server, transport} = start_connected_server()
+
+      rec_params = %{
+        flags: Frame.flag_unique(),
+        interface_index: 4,
+        fullname: "timeout-claim.local.",
+        rr_type: 1,
+        rr_class: 1,
+        rdata: <<192, 168, 1, 77>>,
+        ttl: 120
+      }
+
+      # Slow transport.send so Server.register_record's GenServer.call times out
+      # while the server is still opening the record.
+      :ok = FakeTransport.set_send_delay(transport, 80)
+
+      assert {:timeout, _} = catch_exit(Server.register_record(server, rec_params, [], 20))
+
+      # First frame is reg_record; the FIFO cast({:cancel, ref}) must immediately
+      # follow with remove_record so the Unique claim does not leak.
+      assert {:ok, reg_wire} = FakeTransport.peer_recv(transport, 1, 2_000)
+
+      assert {:ok, %Header{op: 2, reg_index: reg_idx}, {:reg_record, _}} =
+               Frame.decode_frame(reg_wire)
+
+      assert {:ok, rem_wire} = FakeTransport.peer_recv(transport, 1, 2_000)
+
+      assert {:ok, %Header{op: 3, reg_index: ^reg_idx}, {:remove_record, _}} =
+               Frame.decode_frame(rem_wire)
+
+      # Reset delay and confirm the same Unique record can now be registered without collision.
+      :ok = FakeTransport.set_send_delay(transport, 0)
+      assert {:ok, ref2} = Server.register_record(server, rec_params)
+      assert :ok = Server.cancel(server, ref2)
+    end
+  end
+
+  describe "multiplexed operations, deframing, and async errors" do
+    test "routes split frames with trailing TLVs and isolates concurrent operations" do
+      {server, transport} = start_connected_server()
+
+      {:ok, ref1} =
+        Server.open(
+          server,
+          {:browse, %{flags: 0, interface_index: 0, regtype: "_http._tcp", domain: "local"}}
+        )
+
+      {:ok, wire1} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, %Header{op: 6, ipc_flags: 4, client_context: ctx1}, {:browse, req1}} =
+        Frame.decode_frame(wire1)
+
+      assert Bitwise.band(req1.flags, Frame.flag_share_connection()) != 0
+
+      {:ok, ref2} =
+        Server.open(
+          server,
+          {:browse, %{flags: 0, interface_index: 0, regtype: "_ssh._tcp", domain: "local"}}
+        )
+
+      {:ok, wire2} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, ipc_flags: 4, client_context: ctx2}, _} = Frame.decode_frame(wire2)
+      assert ctx1 != ctx2
+
+      reply1 =
+        {:browse_reply,
+         %{
+           flags: Frame.flag_add(),
+           interface_index: 4,
+           error: 0,
+           name: "Web",
+           regtype: "_http._tcp.",
+           domain: "local."
+         }}
+
+      reply2 =
+        {:browse_reply,
+         %{
+           flags: Frame.flag_add(),
+           interface_index: 4,
+           error: 0,
+           name: "Box",
+           regtype: "_ssh._tcp.",
+           domain: "local."
+         }}
+
+      {:ok, f1} =
+        Frame.encode_reply(reply1, ctx1, 0, Header.ipc_flag_trailing_tlvs(), <<1, 2, 3, 4>>)
+
+      {:ok, f2} = Frame.encode_reply(reply2, ctx2, 0, 0, <<>>)
+
+      # Split across chunks and coalesce boundary.
+      combined = f1 <> f2
+      <<part1::binary-size(19), part2::binary-size(25), part3::binary>> = combined
+      :ok = FakeTransport.peer_send(transport, 1, part1)
+      :ok = FakeTransport.peer_send(transport, 1, part2)
+      :ok = FakeTransport.peer_send(transport, 1, part3)
+
+      assert_receive {:bonjour, ^ref1, ^reply1}
+      assert_receive {:bonjour, ^ref2, ^reply2}
+
+      # async_error on ref1 cancels ref1 only; ref2 stays healthy.
+      {:ok, err_frame} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}},
+          ctx1,
+          0,
+          0
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, err_frame)
+      assert_receive {:bonjour, ^ref1, {:error, :bad_param}}
+
+      # Server sends cancel_request for ctx1 automatically.
+      assert {:ok, cancel_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx1}, :cancel} =
+               Frame.decode_frame(cancel_wire)
+
+      # Sibling ref2 still receives replies.
+      {:ok, f2_again} = Frame.encode_reply(reply2, ctx2)
+      :ok = FakeTransport.peer_send(transport, 1, f2_again)
+      assert_receive {:bonjour, ^ref2, ^reply2}
+
+      # Clean idempotent cancel for ref2.
+      assert :ok = Server.cancel(server, ref2)
+      assert {:ok, cancel2_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx2}, :cancel} =
+               Frame.decode_frame(cancel2_wire)
+
+      assert :ok = Server.cancel(server, ref2)
+    end
+
+    test "enforces local Unique record collisions and supports update_record & cancel" do
+      {server, transport} = start_connected_server()
+
+      rec_params = %{
+        flags: Frame.flag_unique(),
+        interface_index: 4,
+        fullname: "Alias.local.",
+        rr_type: 1,
+        rr_class: 1,
+        rdata: <<192, 168, 1, 50>>,
+        ttl: 120
+      }
+
+      {:ok, rec_ref} = Server.register_record(server, rec_params)
+      {:ok, reg_wire} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, %Header{op: 2, reg_index: reg_idx, client_context: ctx}, _} =
+        Frame.decode_frame(reg_wire)
+
+      assert reg_idx == 0
+
+      # Local collision on case-insensitive / escaped equivalent name rejects immediately.
+      assert {:error, :collision} =
+               Server.register_record(server, %{rec_params | fullname: "\\097lias.local."})
+
+      # Acknowledge registration and update record.
+      {:ok, ack} =
+        Frame.encode_reply({:reg_record_reply, %{flags: 0, interface_index: 4, error: 0}}, ctx)
+
+      :ok = FakeTransport.peer_send(transport, 1, ack)
+      assert_receive {:bonjour, ^rec_ref, {:reg_record_reply, %{error: 0}}}
+
+      assert :ok =
+               Server.update_record(server, rec_ref, %{flags: 0, rdata: <<10, 0, 0, 5>>, ttl: 60})
+
+      {:ok, upd_wire} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, %Header{op: 11, reg_index: ^reg_idx}, {:update_record, upd}} =
+        Frame.decode_frame(upd_wire)
+
+      assert upd.rdata == <<10, 0, 0, 5>>
+
+      # Cancel sends remove_record and releases local claim.
+      assert :ok = Server.cancel(server, rec_ref)
+      {:ok, rem_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 3, reg_index: ^reg_idx}, {:remove_record, _}} =
+               Frame.decode_frame(rem_wire)
+
+      assert {:ok, rec_ref2} = Server.register_record(server, rec_params)
+      {:ok, reg_wire2} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 2, reg_index: reg_idx2}, _} = Frame.decode_frame(reg_wire2)
+      assert reg_idx2 == 1
+      assert :ok = Server.cancel(server, rec_ref2)
+    end
+
+    test "supports service TXT updates and add_record child lifecycle" do
+      {server, transport} = start_connected_server()
+
+      svc_req =
+        {:reg_service,
+         %{
+           flags: Frame.flag_no_auto_rename(),
+           interface_index: 0,
+           name: "App",
+           regtype: "_http._tcp",
+           domain: "local",
+           host: "",
+           port: 4000,
+           txt_record: <<>>
+         }}
+
+      {:ok, svc_ref} = Server.open(server, svc_req)
+      {:ok, svc_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 5, client_context: svc_ctx}, _} = Frame.decode_frame(svc_wire)
+
+      {:ok, svc_reply} =
+        Frame.encode_reply(
+          {:reg_service_reply,
+           %{
+             flags: 2,
+             interface_index: 0,
+             error: 0,
+             name: "App",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          svc_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, svc_reply)
+      assert_receive {:bonjour, ^svc_ref, {:reg_service_reply, %{name: "App"}}}
+
+      # Update default TXT uses TXT_RECORD_INDEX (0xFFFF_FFFF).
+      assert :ok = Server.update_service_txt(server, svc_ref, <<3, "a=1">>, 0)
+      {:ok, txt_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 11, client_context: ^svc_ctx, reg_index: 0xFFFF_FFFF},
+              {:update_record, %{rdata: <<3, "a=1">>}}} = Frame.decode_frame(txt_wire)
+
+      # Add child record and verify async_error attribution.
+      {:ok, child_ref} =
+        Server.add_record(server, svc_ref, %{flags: 0, rr_type: 16, rdata: <<1, "x">>, ttl: 60})
+
+      {:ok, add_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 10, client_context: ^svc_ctx}, {:add_record, _}} =
+               Frame.decode_frame(add_wire)
+
+      {:ok, err_frame} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}},
+          svc_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, err_frame)
+      assert_receive {:bonjour, ^child_ref, {:error, :bad_param}}
+
+      assert :ok = Server.cancel(server, svc_ref)
+    end
+
+    test "filters non-A/AAAA and per-family NoSuchRecord addrinfo replies" do
+      {server, transport} = start_connected_server()
+
+      {:ok, ai_ref} =
+        Server.open(
+          server,
+          {:addrinfo, %{flags: 0, interface_index: 0, protocol: 3, hostname: "host.local."}}
+        )
+
+      {:ok, wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 15, client_context: ctx}, _} = Frame.decode_frame(wire)
+
+      {:ok, cname_frame} =
+        Frame.encode_reply(
+          {:addrinfo_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             hostname: "host.local.",
+             rr_type: Frame.type_cname(),
+             rr_class: 1,
+             rdata: <<4, "real", 5, "local", 0>>,
+             ttl: 120
+           }},
+          ctx
+        )
+
+      {:ok, nosuch_frame} =
+        Frame.encode_reply(
+          {:addrinfo_reply,
+           %{
+             flags: 0,
+             interface_index: 4,
+             error: Frame.err_no_such_record(),
+             hostname: "host.local.",
+             rr_type: Frame.type_aaaa(),
+             rr_class: 1,
+             rdata: <<>>,
+             ttl: 0
+           }},
+          ctx
+        )
+
+      {:ok, v4_frame} =
+        Frame.encode_reply(
+          {:addrinfo_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             hostname: "host.local.",
+             rr_type: Frame.type_a(),
+             rr_class: 1,
+             rdata: <<192, 168, 1, 20>>,
+             ttl: 120
+           }},
+          ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, cname_frame <> nosuch_frame <> v4_frame)
+
+      assert_receive {:bonjour, ^ai_ref,
+                      {:addrinfo,
+                       %{address: {192, 168, 1, 20}, interface_index: 4, hostname: "host.local."}}}
+
+      refute_receive {:bonjour, ^ai_ref, _}, 50
+    end
+  end
+
+  describe "EOF fan-out and framing errors" do
+    test "daemon EOF fans out {:error, :closed} to all active watchers and notifies owner" do
+      {server, transport} = start_connected_server(notify: self())
+
+      {:ok, r1} =
+        Server.open(
+          server,
+          {:browse, %{flags: 0, interface_index: 0, regtype: "_http._tcp", domain: "local"}}
+        )
+
+      {:ok, _} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, r2} =
+        Server.open(
+          server,
+          {:addrinfo, %{flags: 0, interface_index: 0, protocol: 3, hostname: "host.local."}}
+        )
+
+      {:ok, _} = FakeTransport.peer_recv(transport, 1)
+
+      :ok = FakeTransport.peer_close(transport, 1)
+
+      assert_receive {:bonjour, ^r1, {:error, :closed}}
+      assert_receive {:bonjour, ^r2, {:error, :closed}}
+      assert_receive {:bonjour_closed, ^server, :closed}
+
+      # New operations are rejected cleanly without hanging.
+      assert {:error, :closed} =
+               Server.open(
+                 server,
+                 {:browse,
+                  %{flags: 0, interface_index: 0, regtype: "_http._tcp", domain: "local"}}
+               )
+    end
+
+    test "framing error tears down connection and releases watchers" do
+      {server, transport} = start_connected_server(notify: self())
+
+      {:ok, r1} =
+        Server.open(
+          server,
+          {:browse, %{flags: 0, interface_index: 0, regtype: "_http._tcp", domain: "local"}}
+        )
+
+      {:ok, _} = FakeTransport.peer_recv(transport, 1)
+
+      # Version 99 invalid header triggers deframer error.
+      {:ok, bad_hdr} = Header.encode(%Header{version: 99, datalen: 0, ipc_flags: 0, op: 66})
+      :ok = FakeTransport.peer_push_data(transport, 1, bad_hdr)
+
+      assert_receive {:bonjour, ^r1, {:error, :closed}}
+      assert_receive {:bonjour_closed, ^server, {:framing_error, {:invalid_version, 99}}}
+      assert FakeTransport.conn_closed?(transport, 1)
+    end
+  end
+end
