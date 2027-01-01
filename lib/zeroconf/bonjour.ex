@@ -558,12 +558,12 @@ defmodule Zeroconf.Bonjour do
   def cancel_pending(ref, %__MODULE__{} = state) do
     case Map.pop(state.pending, ref) do
       {nil, _pending} ->
-        {:ok, state}
+        {:retired, state}
 
       {entry, next_pending} ->
         cancel_pending_timers(entry)
         safe_cancel(state.server, ref)
-        {:ok, %{state | pending: next_pending}}
+        {:retired, %{state | pending: next_pending}}
     end
   end
 
