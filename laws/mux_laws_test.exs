@@ -394,5 +394,102 @@ defmodule Zeroconf.Bonjour.MuxLawsTest do
       proof: ~LEAN"""
       exact MuxProofs.eof_fanout_releases_pending_sync_and_active_watchers caller
       """
+
+    law record_update_preserves_delayed_errors_and_isolates_cancel(err1, err2),
+      requires: is_integer(err1) and err1 !== 0 and is_integer(err2) and err2 !== 0,
+      ensures:
+        (
+          m0 = %Mux{phase: :connected}
+
+          rec1 = %{
+            flags: Frame.flag_unique(),
+            interface_index: 0,
+            fullname: "dup.local.",
+            rr_type: 1,
+            rr_class: 1,
+            rdata: <<10, 0, 0, 1>>,
+            ttl: 60
+          }
+
+          rec2 = %{
+            flags: Frame.flag_shared(),
+            interface_index: 0,
+            fullname: "shared.local.",
+            rr_type: 1,
+            rr_class: 1,
+            rdata: <<10, 0, 0, 1>>,
+            ttl: 120
+          }
+
+          upd1 = %{flags: 0, rdata: <<10, 0, 0, 2>>, ttl: 60}
+          upd2 = %{flags: 0, rdata: <<10, 0, 0, 3>>, ttl: 90}
+
+          {m1, [{:send, f_r1}]} = Mux.step(m0, {:register_record, :r1, rec1})
+          {m2, [{:send, f_r2}]} = Mux.step(m1, {:register_record, :r2, rec2})
+          {:ok, %Header{client_context: rc1}, _} = Header.take(f_r1)
+          {:ok, %Header{client_context: rc2}, _} = Header.take(f_r2)
+
+          {%Mux{next_context_id: nc_after_u1} = m3, [{:send, f_u1a}]} =
+            Mux.step(m2, {:update_record, :r1, upd1})
+
+          {%Mux{next_context_id: nc_after_u2} = m4, [{:send, f_u1b}]} =
+            Mux.step(m3, {:update_record, :r1, upd2})
+
+          {m5, [{:send, f_u2}]} = Mux.step(m4, {:update_record, :r2, upd1})
+
+          {:ok, %Header{client_context: u1a}, _} = Header.take(f_u1a)
+          {:ok, %Header{client_context: u1b}, _} = Header.take(f_u1b)
+          {:ok, %Header{client_context: u2}, _} = Header.take(f_u2)
+
+          e2_reply = {:async_error, %{flags: 0, interface_index: 0, error: err2}}
+          e1_reply = {:async_error, %{flags: 0, interface_index: 0, error: err1}}
+
+          # Reversed error order for :r1 (update 2's error first, update 1's error second)
+          {m6, a_r1_e2} =
+            Mux.step(m5, {:reply, %Header{op: 73, client_context: u1b, reg_index: 0}, e2_reply})
+
+          {m7, a_r1_e1} =
+            Mux.step(m6, {:reply, %Header{op: 73, client_context: u1a, reg_index: 0}, e1_reply})
+
+          # Independent ref :r2 receives its own error
+          {m8, a_r2_e1} =
+            Mux.step(m7, {:reply, %Header{op: 73, client_context: u2, reg_index: 0}, e1_reply})
+
+          # Cancel :r1 -> late error for u1a is silently dropped; :r2 remains active until EOF
+          {m9, [{:send, _rem1}]} = Mux.step(m8, {:cancel, :r1})
+
+          {m10, a_late_r1} =
+            Mux.step(m9, {:reply, %Header{op: 73, client_context: u1a, reg_index: 0}, e1_reply})
+
+          {%Mux{phase: closed_phase, pending_updates: closed_updates} = m11, a_eof} =
+            Mux.step(m10, :eof)
+
+          {m12, a_post_eof} =
+            Mux.step(m11, {:reply, %Header{op: 73, client_context: u2, reg_index: 0}, e1_reply})
+
+          u1a === u1b and
+            u1a !== rc1 and
+            u1a !== rc2 and
+            u2 !== u1a and
+            u2 !== rc1 and
+            u2 !== rc2 and
+            nc_after_u2 === nc_after_u1 and
+            m6 === m5 and
+            a_r1_e2 === [{:deliver, :r1, {:error, Frame.error_reason(err2)}}] and
+            m7 === m5 and
+            a_r1_e1 === [{:deliver, :r1, {:error, Frame.error_reason(err1)}}] and
+            m8 === m5 and
+            a_r2_e1 === [{:deliver, :r2, {:error, Frame.error_reason(err1)}}] and
+            m10 === m9 and
+            a_late_r1 === [] and
+            closed_phase === :closed and
+            closed_updates === %{} and
+            a_eof === [{:deliver, :r2, {:error, :closed}}] and
+            m12 === m11 and
+            a_post_eof === []
+        ),
+      proof: ~LEAN"""
+      exact MuxProofs.record_update_preserves_delayed_errors_and_isolates_cancel err1 err2 requires
+      """
   end
 end

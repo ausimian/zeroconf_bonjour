@@ -397,7 +397,8 @@ defmodule Zeroconf.Bonjour.Machine.MuxTest do
       assert upd_hdr.client_context != reg_hdr.client_context
       assert upd_hdr.reg_index == reg_hdr.reg_index
 
-      # async_error for update_record delivers error to :r1 while keeping :r1 and its claim alive
+      # async_error for update_record delivers error to :r1 while keeping :r1, its claim,
+      # and its stable update route alive until cancellation.
       {m3, err_actions} =
         Mux.step(
           m2,
@@ -408,7 +409,198 @@ defmodule Zeroconf.Bonjour.Machine.MuxTest do
       assert err_actions == [{:deliver, :r1, {:error, :bad_param}}]
       assert Map.has_key?(m3.operations, reg_hdr.client_context)
       assert length(m3.claims) == 1
-      assert m3.pending_updates == %{}
+      assert Map.has_key?(m3.pending_updates, upd_hdr.client_context)
+
+      {m4, [{:send, _rem_frame}]} = Mux.step(m3, {:cancel, :r1})
+      assert m4.pending_updates == %{}
+    end
+
+    test "preserves delayed and reversed-order errors across back-to-back updates with O(1) bookkeeping" do
+      m0 = connected_mux()
+
+      rec = %{
+        flags: Frame.flag_unique(),
+        interface_index: 0,
+        fullname: "backtoback.local.",
+        rr_type: Frame.type_a(),
+        rr_class: Frame.class_in(),
+        rdata: <<10, 0, 0, 1>>,
+        ttl: 60
+      }
+
+      {m1, [{:send, reg_frame}]} = Mux.step(m0, {:register_record, :r1, rec})
+      {:ok, reg_hdr, _} = Frame.decode_frame(reg_frame)
+
+      {m2, [{:send, upd1_frame}]} =
+        Mux.step(m1, {:update_record, :r1, %{flags: 0, rdata: <<10, 0, 0, 2>>, ttl: 60}})
+
+      {:ok, upd1_hdr, _} = Frame.decode_frame(upd1_frame)
+      ctx_after_first = m2.next_context_id
+
+      {m3, [{:send, upd2_frame}]} =
+        Mux.step(m2, {:update_record, :r1, %{flags: 0, rdata: <<10, 0, 0, 3>>, ttl: 90}})
+
+      {:ok, upd2_hdr, _} = Frame.decode_frame(upd2_frame)
+
+      # Stable per-record routing reuses the same non-zero update context and keeps O(1) state.
+      assert upd1_hdr.client_context == upd2_hdr.client_context
+      assert upd1_hdr.client_context != reg_hdr.client_context
+      assert upd1_hdr.client_context != <<0::64>>
+      assert m3.next_context_id == ctx_after_first
+      assert map_size(m3.pending_updates) == 1
+
+      # Deliver errors in reversed order (update 2 error first, update 1 error second).
+      {m4, err2_actions} =
+        Mux.step(
+          m3,
+          {:reply, %Header{op: 73, client_context: upd2_hdr.client_context, reg_index: 0},
+           {:async_error, %{flags: 0, interface_index: 0, error: -65_539}}}
+        )
+
+      assert err2_actions == [{:deliver, :r1, {:error, :no_memory}}]
+
+      {m5, err1_actions} =
+        Mux.step(
+          m4,
+          {:reply, %Header{op: 73, client_context: upd1_hdr.client_context, reg_index: 0},
+           {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}}}
+        )
+
+      assert err1_actions == [{:deliver, :r1, {:error, :bad_param}}]
+      assert Map.has_key?(m5.operations, reg_hdr.client_context)
+      assert length(m5.claims) == 1
+
+      # Many silent successful updates keep pending_updates strictly bounded to 1 entry.
+      m_many =
+        Enum.reduce(1..50, m5, fn i, acc ->
+          {next, [{:send, frame}]} =
+            Mux.step(acc, {:update_record, :r1, %{flags: 0, rdata: <<10, 0, 0, i>>, ttl: 120}})
+
+          {:ok, hdr, _} = Frame.decode_frame(frame)
+          assert hdr.client_context == upd1_hdr.client_context
+          next
+        end)
+
+      assert map_size(m_many.pending_updates) == 1
+      assert m_many.next_context_id == ctx_after_first
+    end
+
+    test "isolates update errors across independent refs, cancellation, ref reuse, fatal error, and eof" do
+      m0 = connected_mux()
+
+      rec1 = %{
+        flags: Frame.flag_unique(),
+        interface_index: 0,
+        fullname: "rec1.local.",
+        rr_type: Frame.type_a(),
+        rr_class: Frame.class_in(),
+        rdata: <<10, 0, 1, 1>>,
+        ttl: 60
+      }
+
+      rec2 = %{rec1 | fullname: "rec2.local.", rdata: <<10, 0, 2, 1>>}
+
+      {m1, [{:send, reg1_f}]} = Mux.step(m0, {:register_record, :r1, rec1})
+      {m2, [{:send, reg2_f}]} = Mux.step(m1, {:register_record, :r2, rec2})
+      {:ok, reg1_hdr, _} = Frame.decode_frame(reg1_f)
+      {:ok, reg2_hdr, _} = Frame.decode_frame(reg2_f)
+
+      {m3, [{:send, u1_f}]} =
+        Mux.step(m2, {:update_record, :r1, %{flags: 0, rdata: <<10, 0, 1, 2>>, ttl: 60}})
+
+      {m4, [{:send, u2_f}]} =
+        Mux.step(m3, {:update_record, :r2, %{flags: 0, rdata: <<10, 0, 2, 2>>, ttl: 60}})
+
+      {:ok, u1_hdr, _} = Frame.decode_frame(u1_f)
+      {:ok, u2_hdr, _} = Frame.decode_frame(u2_f)
+
+      contexts = [
+        reg1_hdr.client_context,
+        reg2_hdr.client_context,
+        u1_hdr.client_context,
+        u2_hdr.client_context
+      ]
+
+      assert length(Enum.uniq(contexts)) == 4
+      assert map_size(m4.pending_updates) == 2
+
+      # Interleaved errors route strictly to each record's own ref.
+      {m5, a2} =
+        Mux.step(
+          m4,
+          {:reply, %Header{op: 73, client_context: u2_hdr.client_context, reg_index: 0},
+           {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}}}
+        )
+
+      assert a2 == [{:deliver, :r2, {:error, :bad_param}}]
+
+      {m6, a1} =
+        Mux.step(
+          m5,
+          {:reply, %Header{op: 73, client_context: u1_hdr.client_context, reg_index: 0},
+           {:async_error, %{flags: 0, interface_index: 0, error: -65_539}}}
+        )
+
+      assert a1 == [{:deliver, :r1, {:error, :no_memory}}]
+
+      # Cancelling :r1 drops u1_ctx; late error for u1_ctx is dropped even after :r1 ref is reused.
+      {m7, [{:send, _rem1}]} = Mux.step(m6, {:cancel, :r1})
+      assert map_size(m7.pending_updates) == 1
+      refute Map.has_key?(m7.pending_updates, u1_hdr.client_context)
+
+      assert {^m7, []} =
+               Mux.step(
+                 m7,
+                 {:reply, %Header{op: 73, client_context: u1_hdr.client_context, reg_index: 0},
+                  {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}}}
+               )
+
+      # Re-registering :r1 allocates a fresh update context; stale u1_ctx still never delivers.
+      {m8, [{:send, _reg1b}]} = Mux.step(m7, {:register_record, :r1, rec1})
+
+      {m9, [{:send, u1b_f}]} =
+        Mux.step(m8, {:update_record, :r1, %{flags: 0, rdata: <<10, 0, 1, 9>>, ttl: 60}})
+
+      {:ok, u1b_hdr, _} = Frame.decode_frame(u1b_f)
+      assert u1b_hdr.client_context != u1_hdr.client_context
+
+      assert {^m9, []} =
+               Mux.step(
+                 m9,
+                 {:reply, %Header{op: 73, client_context: u1_hdr.client_context, reg_index: 0},
+                  {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}}}
+               )
+
+      # Fatal reg_record async_error on reg2_ctx removes :r2 AND purges u2_ctx.
+      {m10, fatal_r2} =
+        Mux.step(
+          m9,
+          {:reply, %Header{op: 73, client_context: reg2_hdr.client_context, reg_index: 0},
+           {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_name_conflict()}}}
+        )
+
+      assert fatal_r2 == [{:deliver, :r2, {:error, :collision}}]
+      refute Map.has_key?(m10.pending_updates, u2_hdr.client_context)
+
+      assert {^m10, []} =
+               Mux.step(
+                 m10,
+                 {:reply, %Header{op: 73, client_context: u2_hdr.client_context, reg_index: 0},
+                  {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}}}
+               )
+
+      # EOF clears remaining pending_updates and drops late errors.
+      {m_closed, eof_actions} = Mux.step(m10, :eof)
+      assert m_closed.phase == :closed
+      assert m_closed.pending_updates == %{}
+      assert eof_actions == [{:deliver, :r1, {:error, :closed}}]
+
+      assert {^m_closed, []} =
+               Mux.step(
+                 m_closed,
+                 {:reply, %Header{op: 73, client_context: u1b_hdr.client_context, reg_index: 0},
+                  {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}}}
+               )
     end
   end
 

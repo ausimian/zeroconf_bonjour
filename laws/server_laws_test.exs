@@ -688,6 +688,118 @@ defmodule Zeroconf.Bonjour.ServerLawEofPeer do
   end
 end
 
+defmodule Zeroconf.Bonjour.ServerLawUpdateErrorsClient do
+  @moduledoc false
+  use Lynx.Recorder
+  use Lynx.Client
+
+  alias Zeroconf.Bonjour.{Server, ServerLawLauncher, ServerLawTransport}
+  alias Zeroconf.Bonjour.Wire.{Frame, Header}
+
+  @rec1 %{
+    flags: Frame.flag_unique(),
+    interface_index: 4,
+    fullname: "u1.local.",
+    rr_type: 1,
+    rr_class: 1,
+    rdata: <<10, 0, 1, 1>>,
+    ttl: 120
+  }
+
+  @rec2 %{
+    flags: Frame.flag_shared(),
+    interface_index: 4,
+    fullname: "u2.local.",
+    rr_type: 1,
+    rr_class: 1,
+    rdata: <<10, 0, 2, 1>>,
+    ttl: 120
+  }
+
+  @upd1 %{flags: 0, rdata: <<10, 0, 1, 2>>, ttl: 60}
+  @upd2 %{flags: 0, rdata: <<10, 0, 1, 3>>, ttl: 90}
+
+  @impl Lynx.Client
+  def init(%{transport: transport, launcher: launcher}, _arg) do
+    {:ok, server} = ServerLawLauncher.ensure_connected_server(launcher, transport)
+    %{transport: transport, server: server, outcome: :none}
+  end
+
+  @impl Lynx.Client
+  def turn(%{transport: transport, server: server} = state) do
+    {:ok, r1} = Server.register_record(server, @rec1, [], :infinity)
+    {:ok, _reg1_wire} = ServerLawTransport.peer_recv(transport)
+
+    {:ok, r2} = Server.register_record(server, @rec2, [], :infinity)
+    {:ok, _reg2_wire} = ServerLawTransport.peer_recv(transport)
+
+    # Two back-to-back updates on r1 plus one update on independent ref r2.
+    :ok = Server.update_record(server, r1, @upd1, :infinity)
+    {:ok, u1a_wire} = ServerLawTransport.peer_recv(transport)
+    {:ok, %Header{op: 11, client_context: u1a_ctx}, _} = Frame.decode_frame(u1a_wire)
+
+    :ok = Server.update_record(server, r1, @upd2, :infinity)
+    {:ok, u1b_wire} = ServerLawTransport.peer_recv(transport)
+    {:ok, %Header{op: 11, client_context: u1b_ctx}, _} = Frame.decode_frame(u1b_wire)
+
+    :ok = Server.update_record(server, r2, @upd1, :infinity)
+    {:ok, u2_wire} = ServerLawTransport.peer_recv(transport)
+    {:ok, %Header{op: 11, client_context: u2_ctx}, _} = Frame.decode_frame(u2_wire)
+
+    {:ok, e_r1_2} =
+      Frame.encode_reply(
+        {:async_error, %{flags: 0, interface_index: 0, error: -65_539}},
+        u1b_ctx
+      )
+
+    {:ok, e_r1_1} =
+      Frame.encode_reply(
+        {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}},
+        u1a_ctx
+      )
+
+    {:ok, e_r2} =
+      Frame.encode_reply(
+        {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_policy_denied()}},
+        u2_ctx
+      )
+
+    # Deliver reversed errors for r1 plus independent error for r2.
+    :ok =
+      ServerLawTransport.peer_send(transport, <<e_r1_2::binary, e_r1_1::binary, e_r2::binary>>)
+
+    receive do
+      {:bonjour, ^r1, {:error, :no_memory}} -> :ok
+    end
+
+    receive do
+      {:bonjour, ^r1, {:error, :bad_param}} -> :ok
+    end
+
+    receive do
+      {:bonjour, ^r2, {:error, :policy_denied}} -> :ok
+    end
+
+    # Cancel r1, then inject a late error on u1a_ctx; FIFO barrier ensures r1 receives nothing.
+    :ok = Server.cancel(server, r1, :infinity)
+    :ok = ServerLawTransport.peer_send(transport, e_r1_1)
+    :ok = Server.cancel(server, :fifo_barrier, :infinity)
+
+    late_ok =
+      receive do
+        {:bonjour, ^r1, _late} -> false
+      after
+        0 -> true
+      end
+
+    :ok = Server.cancel(server, r2, :infinity)
+    :ok = Server.stop(server, :infinity)
+
+    outcome = if late_ok and u1a_ctx !== u2_ctx, do: :ok, else: :failed
+    {:stop, :normal, %{state | outcome: outcome}}
+  end
+end
+
 defmodule Zeroconf.Bonjour.ServerLawsTest do
   use ExUnit.Case, async: false
   use Lynx.Case
@@ -705,7 +817,8 @@ defmodule Zeroconf.Bonjour.ServerLawsTest do
     ServerLawIsolationClient,
     ServerLawLauncher,
     ServerLawTransport,
-    ServerLawUniqueCollisionClient
+    ServerLawUniqueCollisionClient,
+    ServerLawUpdateErrorsClient
   }
 
   alias Zeroconf.Bonjour.Machine.Mux
@@ -988,6 +1101,42 @@ defmodule Zeroconf.Bonjour.ServerLawsTest do
           all_outcomes_ok?(clients.peer) and
           match?([%{state: %{closed_notified?: true, abnormal_exit?: false}}], servers.launcher) and
           transport_closed_after_open?(servers.transport),
+      trust: :native,
+      proof: ~LEAN"""
+      bonjour_server_check
+      """
+
+    # Back-to-back record updates preserve delayed/reversed-order async errors,
+    # isolate independent refs, and drop late update errors after cancellation.
+    server_law server_record_update_delayed_errors_and_cancel_isolation,
+      servers: [
+        transport: {ServerLawTransport, [auto_ack?: true]},
+        launcher: {ServerLawLauncher, []}
+      ],
+      clients: [
+        client: {ServerLawUpdateErrorsClient, nil}
+      ],
+      bound: [turns: 1, instances: 1],
+      invariants: [
+        launcher: not state.abnormal_exit?,
+        transport: not state.context_collision? and not state.reg_index_collision?
+      ],
+      ensures:
+        all_outcomes_ok?(clients.client) and
+          match?(
+            [
+              %{
+                state: %{
+                  open_count: 2,
+                  cancel_count: 2,
+                  closed?: true,
+                  context_collision?: false,
+                  reg_index_collision?: false
+                }
+              }
+            ],
+            servers.transport
+          ),
       trust: :native,
       proof: ~LEAN"""
       bonjour_server_check

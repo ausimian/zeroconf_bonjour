@@ -24,6 +24,27 @@ defmodule Zeroconf.Bonjour do
       one-shot `reconfirm_record` sockets in milliseconds (default `4_000`,
       leaving a 1s grace margin below `Zeroconf.Server`'s default `5_000` ms
       call timeout).
+
+  ## Asynchronous Record & Service Updates
+
+  `update_record/4` and `update_service_txt/3` send `update_record_request`
+  frames with `IPC_FLAGS_NOERRSD` over the shared `mDNSResponder` connection.
+  Returning `:ok` guarantees only that the update was locally validated,
+  encoded, and written to the `mDNSResponder` Unix domain socket—not that the
+  daemon has accepted or applied it.
+
+  Because `mDNSResponder` sends no reply when an `IPC_FLAGS_NOERRSD` update
+  succeeds, any daemon rejection arrives asynchronously as
+  `{:zeroconf, ref, {:error, %Zeroconf.Error{}}}` to the handle's `:owner`
+  process while keeping the underlying registration active. For standalone
+  records (`register_record/3`, `register_alias/4`),
+  `Zeroconf.Bonjour.Machine.Mux` assigns a single stable per-record update
+  `client_context` on the first update and reuses it across subsequent updates
+  until cancellation, fatal registration error, or disconnect. This bounds
+  bookkeeping for successful updates to O(1) per active updated record (at most
+  one routing entry per record) while ensuring delayed or out-of-order
+  asynchronous errors from back-to-back updates remain observable and are never
+  routed to another owner.
   """
 
   @behaviour Zeroconf.Backend
@@ -216,6 +237,14 @@ defmodule Zeroconf.Bonjour do
     end
   end
 
+  @doc """
+  Updates the default TXT record of a registered service handle.
+
+  Returns `{:ok, state}` once the `update_record_request` frame has been
+  encoded and written to `mDNSResponder`. Successful updates receive no daemon
+  reply; daemon rejections arrive asynchronously as
+  `{:zeroconf, ref, {:error, %Zeroconf.Error{}}}` to the handle owner.
+  """
   @impl Zeroconf.Backend
   def update_service_txt(handle, txt, %__MODULE__{} = state) do
     case Map.fetch(state.handles, handle) do
@@ -286,6 +315,16 @@ defmodule Zeroconf.Bonjour do
     do_register_record(params, state)
   end
 
+  @doc """
+  Updates `rdata` and `:ttl` for a registered record handle.
+
+  Returns `{:ok, state}` once the `update_record_request` frame has been
+  encoded and written to `mDNSResponder`, not after daemon confirmation.
+  Successful updates receive no daemon reply; daemon rejections arrive
+  asynchronously as `{:zeroconf, ref, {:error, %Zeroconf.Error{}}}` to the
+  handle owner via a stable per-record update context bounded to O(1)
+  bookkeeping per active updated record.
+  """
   @impl Zeroconf.Backend
   def update_record(handle, rdata, opts, %__MODULE__{} = state) do
     case Map.fetch(state.handles, handle) do

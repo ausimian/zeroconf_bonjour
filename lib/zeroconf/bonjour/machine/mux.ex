@@ -9,7 +9,10 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
     32-bit `reg_index` record identifiers (never colliding with
     `TXT_RECORD_INDEX` `0xFFFF_FFFF`).
   - Correlation of `async_error_op` (`op = 73`) strictly by `client_context`
-    (ignoring `reg_index`, which `mDNSResponder` leaves as `0`).
+    (ignoring `reg_index`, which `mDNSResponder` leaves as `0`), including a
+    stable per-record `update_context` for standalone `reg_record` updates so
+    delayed or reordered asynchronous update errors remain observable with
+    O(1) bookkeeping per active updated record.
   - Local uniqueness enforcement across active `Unique` / `KnownUnique`
     `reg_record_request` registrations sharing a connection (working around
     `mDNSResponder` assigning `rr->RRSet = (uintptr_t)request->sd`).
@@ -560,7 +563,7 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
 
   defp handle_update_record(mux, rec_ref, params) do
     case fetch_record_target(mux, rec_ref) do
-      {:ok, :reg_record, op_ctx, op, reg_index} ->
+      {:ok, :reg_record, op_ctx, %{update_context: nil} = op, reg_index} ->
         if mux.next_context_id > @max_u64 do
           {mux, [{:deliver, rec_ref, {:error, :context_exhausted}}]}
         else
@@ -573,18 +576,13 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
                  Header.ipc_flag_noerrsd()
                ) do
             {:ok, frame} ->
-              pending_updates =
-                mux.pending_updates
-                |> delete_optional_key(op.update_context)
-                |> Map.put(update_ctx, {op_ctx, rec_ref})
-
               updated_op = %{op | update_context: update_ctx}
 
               next = %{
                 mux
                 | next_context_id: mux.next_context_id + 1,
                   operations: Map.put(mux.operations, op_ctx, updated_op),
-                  pending_updates: pending_updates
+                  pending_updates: Map.put(mux.pending_updates, update_ctx, {op_ctx, rec_ref})
               }
 
               {next, [{:send, frame}]}
@@ -592,6 +590,20 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
             {:error, reason} ->
               {mux, [{:deliver, rec_ref, {:error, reason}}]}
           end
+        end
+
+      {:ok, :reg_record, _op_ctx, %{update_context: update_ctx}, reg_index} ->
+        case Frame.encode_request(
+               {:update_record, params},
+               update_ctx,
+               reg_index,
+               Header.ipc_flag_noerrsd()
+             ) do
+          {:ok, frame} ->
+            {mux, [{:send, frame}]}
+
+          {:error, reason} ->
+            {mux, [{:deliver, rec_ref, {:error, reason}}]}
         end
 
       {:ok, :add_record, owner_ctx, reg_index} ->
@@ -876,23 +888,8 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
 
   defp handle_record_update_error(mux, update_ctx, err) do
     case Map.fetch(mux.pending_updates, update_ctx) do
-      {:ok, {owner_ctx, rec_ref}} ->
-        operations =
-          case Map.fetch(mux.operations, owner_ctx) do
-            {:ok, %{update_context: ^update_ctx} = op} ->
-              Map.put(mux.operations, owner_ctx, %{op | update_context: nil})
-
-            _ ->
-              mux.operations
-          end
-
-        next = %{
-          mux
-          | operations: operations,
-            pending_updates: Map.delete(mux.pending_updates, update_ctx)
-        }
-
-        {next, [{:deliver, rec_ref, {:error, Frame.error_reason(err)}}]}
+      {:ok, {_owner_ctx, rec_ref}} ->
+        {mux, [{:deliver, rec_ref, {:error, Frame.error_reason(err)}}]}
 
       :error ->
         {mux, []}

@@ -1963,4 +1963,431 @@ theorem eof_fanout_releases_pending_sync_and_active_watchers (caller : Lynx.Term
     integerSegment_u64_1, integerSegment_u64_2, enc_browse_payload, hw1_e, hw2_e,
     cmp_ctx2_ctx1, hcoll0, hcoll2]
 
+private def upd1Body : List UInt8 :=
+  [0, 0, 0, 0, 0, 4, 10, 0, 0, 2, 0, 0, 0, 60]
+
+private def upd2Body : List UInt8 :=
+  [0, 0, 0, 0, 0, 4, 10, 0, 0, 3, 0, 0, 0, 90]
+
+private theorem enc_upd1_payload :
+    Elixir.Zeroconf.Bonjour.Wire.Frame.«encode_request_payload/1»
+      (.tuple #[.atom "update_record", .map [
+        (.atom "flags", .integer 0),
+        (.atom "rdata", .bitstring ⟨#[10, 0, 0, 2]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)),
+        (.atom "ttl", .integer 60)]]) =
+    .ok (.tuple #[.atom "ok", .integer 11, bin upd1Body]) := rfl
+
+private theorem enc_upd2_payload :
+    Elixir.Zeroconf.Bonjour.Wire.Frame.«encode_request_payload/1»
+      (.tuple #[.atom "update_record", .map [
+        (.atom "flags", .integer 0),
+        (.atom "rdata", .bitstring ⟨#[10, 0, 0, 3]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)),
+        (.atom "ttl", .integer 90)]]) =
+    .ok (.tuple #[.atom "ok", .integer 11, bin upd2Body]) := rfl
+
+private theorem integerSegment_u64_3 :
+    Lynx.Term.Bitstring.integerSegment (.integer 3) (.integer 64) 1 Bool.false =
+      .ok (bin [0, 0, 0, 0, 0, 0, 0, 3]) := rfl
+
+private theorem integerSegment_u64_4 :
+    Lynx.Term.Bitstring.integerSegment (.integer 4) (.integer 64) 1 Bool.false =
+      .ok (bin [0, 0, 0, 0, 0, 0, 0, 4]) := rfl
+
+private theorem cmp_ctx_ne (a b : List UInt8) (hne : a ≠ b) :
+    Lynx.Term.compareExact ((bin a).fuel (bin b)) (bin a) (bin b) ≠ .eq := by
+  intro h
+  have heq := Lynx.Term.eq_of_canonical (.bitstring _ _ _) (.bitstring _ _ _) h
+  have hba : ByteArray.mk a.toArray = ByteArray.mk b.toArray := by
+    injection heq
+  have hlist : a = b := by
+    have := congrArg (fun x => x.data.toList) hba
+    simpa using this
+  exact hne hlist
+
+private theorem cmp_ctx3_ctx1 :
+    Lynx.Term.compareExact ((bin [0, 0, 0, 0, 0, 0, 0, 3]).fuel (bin [0, 0, 0, 0, 0, 0, 0, 1]))
+      (bin [0, 0, 0, 0, 0, 0, 0, 3]) (bin [0, 0, 0, 0, 0, 0, 0, 1]) ≠ .eq :=
+  cmp_ctx_ne _ _ (by decide)
+
+private theorem cmp_ctx3_ctx2 :
+    Lynx.Term.compareExact ((bin [0, 0, 0, 0, 0, 0, 0, 3]).fuel (bin [0, 0, 0, 0, 0, 0, 0, 2]))
+      (bin [0, 0, 0, 0, 0, 0, 0, 3]) (bin [0, 0, 0, 0, 0, 0, 0, 2]) ≠ .eq :=
+  cmp_ctx_ne _ _ (by decide)
+
+private theorem cmp_ctx4_ctx1 :
+    Lynx.Term.compareExact ((bin [0, 0, 0, 0, 0, 0, 0, 4]).fuel (bin [0, 0, 0, 0, 0, 0, 0, 1]))
+      (bin [0, 0, 0, 0, 0, 0, 0, 4]) (bin [0, 0, 0, 0, 0, 0, 0, 1]) ≠ .eq :=
+  cmp_ctx_ne _ _ (by decide)
+
+private theorem cmp_ctx4_ctx2 :
+    Lynx.Term.compareExact ((bin [0, 0, 0, 0, 0, 0, 0, 4]).fuel (bin [0, 0, 0, 0, 0, 0, 0, 2]))
+      (bin [0, 0, 0, 0, 0, 0, 0, 4]) (bin [0, 0, 0, 0, 0, 0, 0, 2]) ≠ .eq :=
+  cmp_ctx_ne _ _ (by decide)
+
+private theorem cmp_ctx4_ctx3 :
+    Lynx.Term.compareExact ((bin [0, 0, 0, 0, 0, 0, 0, 4]).fuel (bin [0, 0, 0, 0, 0, 0, 0, 3]))
+      (bin [0, 0, 0, 0, 0, 0, 0, 4]) (bin [0, 0, 0, 0, 0, 0, 0, 3]) ≠ .eq :=
+  cmp_ctx_ne _ _ (by decide)
+
+private theorem cmp_ctx3_ctx4 :
+    Lynx.Term.compareExact ((bin [0, 0, 0, 0, 0, 0, 0, 3]).fuel (bin [0, 0, 0, 0, 0, 0, 0, 4]))
+      (bin [0, 0, 0, 0, 0, 0, 0, 3]) (bin [0, 0, 0, 0, 0, 0, 0, 4]) ≠ .eq :=
+  cmp_ctx_ne _ _ (by decide)
+
+theorem record_update_preserves_delayed_errors_and_isolates_cancel (err1 err2 : Lynx.Term)
+    (requires :
+      Elixir.Zeroconf.Bonjour.MuxLawsTest.«record_update_preserves_delayed_errors_and_isolates_cancel:requires/2»
+        err1 err2 = .ok Lynx.Term.true) :
+    Elixir.Zeroconf.Bonjour.MuxLawsTest.«record_update_preserves_delayed_errors_and_isolates_cancel:ensures/2»
+        err1 err2 = .ok Lynx.Term.true := by
+  simp [Elixir.Zeroconf.Bonjour.MuxLawsTest.«record_update_preserves_delayed_errors_and_isolates_cancel:requires/2»] at requires
+  rcases requires with ⟨⟨⟨he1, _hne1⟩, he2⟩, _hne2⟩
+  cases err1 <;> simp [Erlang.erlang.«is_integer/1»] at he1
+  cases err2 <;> simp [Erlang.erlang.«is_integer/1»] at he2
+  rename_i ez1 ez2
+  obtain ⟨r1, hr1⟩ := error_reason_total ez1
+  obtain ⟨r2, hr2⟩ := error_reason_total ez2
+  let rc1 : Lynx.Term := bin [0, 0, 0, 0, 0, 0, 0, 1]
+  let rc2 : Lynx.Term := bin [0, 0, 0, 0, 0, 0, 0, 2]
+  let u1 : Lynx.Term := bin [0, 0, 0, 0, 0, 0, 0, 3]
+  let u2 : Lynx.Term := bin [0, 0, 0, 0, 0, 0, 0, 4]
+  let zctx : Lynx.Term := .bitstring ⟨#[0, 0, 0, 0, 0, 0, 0, 0]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)
+  have hw_r1 := wrap_and_take_header 2 4 0 [0, 0, 0, 0, 0, 0, 0, 1] dupRecBody (by decide) (by decide) (by decide) (by decide) (by decide)
+  have hw_r1_e : Elixir.Zeroconf.Bonjour.Wire.Frame.«wrap_frame/5» (.integer 2) (.integer 4)
+      rc1 (.integer 0) (bin dupRecBody) = _ := hw_r1.1
+  have hw_r1_t := by simpa only [List.append_assoc, List.cons_append, List.nil_append] using hw_r1.2
+  have hw_r2 := wrap_and_take_header 2 4 1 [0, 0, 0, 0, 0, 0, 0, 2] sharedRecBody (by decide) (by decide) (by decide) (by decide) (by decide)
+  have hw_r2_e : Elixir.Zeroconf.Bonjour.Wire.Frame.«wrap_frame/5» (.integer 2) (.integer 4)
+      rc2 (.integer 1) (bin sharedRecBody) = _ := hw_r2.1
+  have hw_r2_t := by simpa only [List.append_assoc, List.cons_append, List.nil_append] using hw_r2.2
+  have hw_u1a := wrap_and_take_header 11 4 0 [0, 0, 0, 0, 0, 0, 0, 3] upd1Body (by decide) (by decide) (by decide) (by decide) (by decide)
+  have hw_u1a_e : Elixir.Zeroconf.Bonjour.Wire.Frame.«wrap_frame/5» (.integer 11) (.integer 4)
+      u1 (.integer 0) (bin upd1Body) = _ := hw_u1a.1
+  have hw_u1a_t := by simpa only [List.append_assoc, List.cons_append, List.nil_append] using hw_u1a.2
+  have hw_u1b := wrap_and_take_header 11 4 0 [0, 0, 0, 0, 0, 0, 0, 3] upd2Body (by decide) (by decide) (by decide) (by decide) (by decide)
+  have hw_u1b_e : Elixir.Zeroconf.Bonjour.Wire.Frame.«wrap_frame/5» (.integer 11) (.integer 4)
+      u1 (.integer 0) (bin upd2Body) = _ := hw_u1b.1
+  have hw_u1b_t := by simpa only [List.append_assoc, List.cons_append, List.nil_append] using hw_u1b.2
+  have hw_u2 := wrap_and_take_header 11 4 1 [0, 0, 0, 0, 0, 0, 0, 4] upd1Body (by decide) (by decide) (by decide) (by decide) (by decide)
+  have hw_u2_e : Elixir.Zeroconf.Bonjour.Wire.Frame.«wrap_frame/5» (.integer 11) (.integer 4)
+      u2 (.integer 1) (bin upd1Body) = _ := hw_u2.1
+  have hw_u2_t := by simpa only [List.append_assoc, List.cons_append, List.nil_append] using hw_u2.2
+  have hrem_p :
+      Elixir.Zeroconf.Bonjour.Wire.Frame.«encode_request_payload/1»
+        (.tuple #[.atom "remove_record", .map [(.atom "flags", .integer 0)]]) =
+      .ok (.tuple #[.atom "ok", .integer 3, bin [0, 0, 0, 0]]) := rfl
+  have hrem_w0 :
+      Elixir.Zeroconf.Bonjour.Wire.Frame.«wrap_frame/5»
+        (.integer 3) (.integer 4) zctx (.integer 0) (bin [0, 0, 0, 0]) =
+      .ok (.tuple #[.atom "ok",
+        bin [0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]]) := rfl
+  let claim0 : Lynx.Term := .tuple #[.integer 0, dupLocalLabels, .integer 1, .integer 1, .integer 0, .atom "true"]
+  let claim1 : Lynx.Term := .tuple #[.integer 1, sharedLocalLabels, .integer 1, .integer 1, .integer 0, .atom "false"]
+  have hnc0 :
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«has_unique_conflict?/6»
+        .nil dupLocalLabels (.integer 1) (.integer 1) (.integer 0) (.atom "true") =
+      .ok (.atom "false") := by
+    rw [Elixir.Zeroconf.Bonjour.Machine.Mux.«has_unique_conflict?/6»]; rfl
+  have hnc1 :
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«has_unique_conflict?/6»
+        (Lynx.Term.list [claim0]) sharedLocalLabels (.integer 1) (.integer 1) (.integer 0) (.atom "false") =
+      .ok (.atom "false") := by
+    rw [Elixir.Zeroconf.Bonjour.Machine.Mux.«has_unique_conflict?/6»]
+    have hneq : Erlang.erlang.«==/2» dupLocalLabels sharedLocalLabels = .ok (.atom "false") := rfl
+    simp [hneq]
+    rw [Elixir.Zeroconf.Bonjour.Machine.Mux.«has_unique_conflict?/6»]; rfl
+  have hrm_claim0 :
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«remove_claim/2»
+        (Lynx.Term.list [claim1, claim0]) (.integer 0) =
+      .ok (Lynx.Term.list [claim1]) := by
+    rw [Elixir.Zeroconf.Bonjour.Machine.Mux.«remove_claim/2»]
+    simp [claim1]
+    rw [Elixir.Zeroconf.Bonjour.Machine.Mux.«remove_claim/2»]
+    simp [claim0]
+    rw [Elixir.Zeroconf.Bonjour.Machine.Mux.«remove_claim/2»]; rfl
+  have hdel_order :
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«delete_first/2»
+        (Lynx.Term.list [rc2, rc1]) rc1 = .ok (Lynx.Term.list [rc2]) := by
+    rw [Elixir.Zeroconf.Bonjour.Machine.Mux.«delete_first/2»]
+    simp [Erlang.erlang.«=:=/2», rc1, rc2, cmp_ctx1_ctx2]
+    rw [Elixir.Zeroconf.Bonjour.Machine.Mux.«delete_first/2»]
+    simp
+  let op_r1_0 : Lynx.Term :=
+    .map [(.atom "ref", .atom "r1"), (.atom "kind", .atom "reg_record"),
+      (.atom "context", rc1), (.atom "reg_index", .integer 0),
+      (.atom "children", .nil), (.atom "registered?", .atom "false"),
+      (.atom "last_mutation", .atom "nil"), (.atom "update_context", .atom "nil")]
+  let op_r1_u : Lynx.Term :=
+    .map [(.atom "ref", .atom "r1"), (.atom "kind", .atom "reg_record"),
+      (.atom "context", rc1), (.atom "reg_index", .integer 0),
+      (.atom "children", .nil), (.atom "registered?", .atom "false"),
+      (.atom "last_mutation", .atom "nil"), (.atom "update_context", u1)]
+  let op_r2_0 : Lynx.Term :=
+    .map [(.atom "ref", .atom "r2"), (.atom "kind", .atom "reg_record"),
+      (.atom "context", rc2), (.atom "reg_index", .integer 1),
+      (.atom "children", .nil), (.atom "registered?", .atom "false"),
+      (.atom "last_mutation", .atom "nil"), (.atom "update_context", .atom "nil")]
+  let op_r2_u : Lynx.Term :=
+    .map [(.atom "ref", .atom "r2"), (.atom "kind", .atom "reg_record"),
+      (.atom "context", rc2), (.atom "reg_index", .integer 1),
+      (.atom "children", .nil), (.atom "registered?", .atom "false"),
+      (.atom "last_mutation", .atom "nil"), (.atom "update_context", u2)]
+  let rec0 : Lynx.Term :=
+    .map [(.atom "ref", .atom "r1"), (.atom "context", rc1), (.atom "owner_context", zctx), (.atom "kind", .atom "reg_record")]
+  let rec1 : Lynx.Term :=
+    .map [(.atom "ref", .atom "r2"), (.atom "context", rc2), (.atom "owner_context", zctx), (.atom "kind", .atom "reg_record")]
+  let m0 := muxStd .nil (.integer 1) (.integer 0) .nil (.map []) (.atom "nil") (.map []) (.atom "connected") (.map []) (.map [])
+  let m1 := muxStd (Lynx.Term.list [claim0]) (.integer 2) (.integer 1) (Lynx.Term.list [rc1]) (.map [(rc1, op_r1_0)]) (.atom "nil") (.map []) (.atom "connected") (.map [(.integer 0, rec0)]) (.map [(.atom "r1", .tuple #[.atom "op", rc1])])
+  let m2 := muxStd (Lynx.Term.list [claim1, claim0]) (.integer 3) (.integer 2) (Lynx.Term.list [rc2, rc1]) (.map [(rc1, op_r1_0), (rc2, op_r2_0)]) (.atom "nil") (.map []) (.atom "connected") (.map [(.integer 0, rec0), (.integer 1, rec1)]) (.map [(.atom "r1", .tuple #[.atom "op", rc1]), (.atom "r2", .tuple #[.atom "op", rc2])])
+  let m3 := muxStd (Lynx.Term.list [claim1, claim0]) (.integer 4) (.integer 2) (Lynx.Term.list [rc2, rc1]) (.map [(rc1, op_r1_u), (rc2, op_r2_0)]) (.atom "nil") (.map [(u1, .tuple #[rc1, .atom "r1"])]) (.atom "connected") (.map [(.integer 0, rec0), (.integer 1, rec1)]) (.map [(.atom "r1", .tuple #[.atom "op", rc1]), (.atom "r2", .tuple #[.atom "op", rc2])])
+  let m5 := muxStd (Lynx.Term.list [claim1, claim0]) (.integer 5) (.integer 2) (Lynx.Term.list [rc2, rc1]) (.map [(rc1, op_r1_u), (rc2, op_r2_u)]) (.atom "nil") (.map [(u1, .tuple #[rc1, .atom "r1"]), (u2, .tuple #[rc2, .atom "r2"])]) (.atom "connected") (.map [(.integer 0, rec0), (.integer 1, rec1)]) (.map [(.atom "r1", .tuple #[.atom "op", rc1]), (.atom "r2", .tuple #[.atom "op", rc2])])
+  let m9 := muxStd (Lynx.Term.list [claim1]) (.integer 5) (.integer 2) (Lynx.Term.list [rc2]) (.map [(rc2, op_r2_u)]) (.atom "nil") (.map [(u2, .tuple #[rc2, .atom "r2"])]) (.atom "connected") (.map [(.integer 1, rec1)]) (.map [(.atom "r2", .tuple #[.atom "op", rc2])])
+  let m11 := muxStd .nil (.integer 5) (.integer 2) .nil (.map []) (.atom "nil") (.map []) (.atom "closed") (.map []) (.map [])
+  have hcoll1 :
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«collect_eof_deliveries/3»
+        (Lynx.Term.list [rc2]) (.map [(rc2, op_r2_u)]) .nil =
+      .ok (Lynx.Term.list [.tuple #[.atom "deliver", .atom "r2", .tuple #[.atom "error", .atom "closed"]]]) := by
+    rw [Elixir.Zeroconf.Bonjour.Machine.Mux.«collect_eof_deliveries/3».eq_def]
+    simp [op_r2_u, Erlang.maps.«find/2», Lynx.Term.mapLookup, Lynx.Term.getMapKeys]
+    rw [Elixir.Zeroconf.Bonjour.Machine.Mux.«collect_eof_deliveries/3».eq_def]
+    simp [Erlang.lists.«reverse/1»]
+  have hs1 : Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2» m0
+      (.tuple #[.atom "register_record", .atom "r1",
+        .map [(.atom "flags", .integer 32), (.atom "interface_index", .integer 0),
+          (.atom "fullname", .bitstring ⟨#[100, 117, 112, 46, 108, 111, 99, 97, 108, 46]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)),
+          (.atom "rr_type", .integer 1), (.atom "rr_class", .integer 1),
+          (.atom "rdata", .bitstring ⟨#[10, 0, 0, 1]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)),
+          (.atom "ttl", .integer 60)]]) =
+      .ok (.tuple #[m1, Lynx.Term.list [.tuple #[.atom "send",
+        bin ((u32BeBytes 1 ++ u32BeBytes dupRecBody.length ++ u32BeBytes 4 ++ u32BeBytes 2 ++ [0, 0, 0, 0, 0, 0, 0, 1] ++ u32BeBytes 0) ++ dupRecBody)]]]) := by
+    simp [m0, m1, muxStd, op_r1_0, rec0, claim0, rc1, zctx,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2»,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«handle_register_record/3»,
+      valid_scope_32, unique_flag_32, norm_dupLocal, hnc0, enc_dup_rec_payload,
+      Elixir.Zeroconf.Bonjour.Wire.Frame.«encode_request/4»,
+      Elixir.Zeroconf.Bonjour.Wire.Frame.«encode_request/5»,
+      validate_ipc_flags_4_nil,
+      Elixir.Zeroconf.Bonjour.Wire.Frame.«prepend_ctrl_path/2»,
+      Elixir.Zeroconf.Bonjour.Wire.Header.«ipc_flag_noerrsd/0»,
+      Erlang.erlang.«is_map_key/2», tryWith_andAlso_false,
+      Erlang.maps.«put/3», Erlang.maps.«update/3»,
+      Lynx.Term.getMapKeys, Lynx.Term.mapPut, Lynx.Term.mapLookup,
+      integerSegment_u64_1, hw_r1_e]
+  have hs2 : Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2» m1
+      (.tuple #[.atom "register_record", .atom "r2",
+        .map [(.atom "flags", .integer 16), (.atom "interface_index", .integer 0),
+          (.atom "fullname", .bitstring ⟨#[115, 104, 97, 114, 101, 100, 46, 108, 111, 99, 97, 108, 46]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)),
+          (.atom "rr_type", .integer 1), (.atom "rr_class", .integer 1),
+          (.atom "rdata", .bitstring ⟨#[10, 0, 0, 1]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)),
+          (.atom "ttl", .integer 120)]]) =
+      .ok (.tuple #[m2, Lynx.Term.list [.tuple #[.atom "send",
+        bin ((u32BeBytes 1 ++ u32BeBytes sharedRecBody.length ++ u32BeBytes 4 ++ u32BeBytes 2 ++ [0, 0, 0, 0, 0, 0, 0, 2] ++ u32BeBytes 1) ++ sharedRecBody)]]]) := by
+    simp [m1, m2, muxStd, op_r1_0, op_r2_0, rec0, rec1, claim0, claim1, rc1, rc2, zctx,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2»,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«handle_register_record/3»,
+      valid_scope_16, unique_flag_16, norm_sharedLocal, hnc1, enc_shared_rec_payload,
+      Elixir.Zeroconf.Bonjour.Wire.Frame.«encode_request/4»,
+      Elixir.Zeroconf.Bonjour.Wire.Frame.«encode_request/5»,
+      validate_ipc_flags_4_nil,
+      Elixir.Zeroconf.Bonjour.Wire.Frame.«prepend_ctrl_path/2»,
+      Elixir.Zeroconf.Bonjour.Wire.Header.«ipc_flag_noerrsd/0»,
+      Erlang.erlang.«is_map_key/2», tryWith_andAlso_false,
+      Erlang.maps.«put/3», Erlang.maps.«update/3»,
+      Lynx.Term.getMapKeys, Lynx.Term.mapPut, Lynx.Term.mapLookup,
+      integerSegment_u64_2, hw_r2_e, cmp_ctx2_ctx1]
+  have hs3 : Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2» m2
+      (.tuple #[.atom "update_record", .atom "r1",
+        .map [(.atom "flags", .integer 0),
+          (.atom "rdata", .bitstring ⟨#[10, 0, 0, 2]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)),
+          (.atom "ttl", .integer 60)]]) =
+      .ok (.tuple #[m3, Lynx.Term.list [.tuple #[.atom "send",
+        bin ((u32BeBytes 1 ++ u32BeBytes upd1Body.length ++ u32BeBytes 4 ++ u32BeBytes 11 ++ [0, 0, 0, 0, 0, 0, 0, 3] ++ u32BeBytes 0) ++ upd1Body)]]]) := by
+    simp [m2, m3, muxStd, op_r1_0, op_r1_u, op_r2_0, rc1, rc2, u1,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2»,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«handle_update_record/3»,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«fetch_record_target/2»,
+      Elixir.Zeroconf.Bonjour.Wire.Frame.«encode_request/4»,
+      Elixir.Zeroconf.Bonjour.Wire.Frame.«encode_request/5»,
+      validate_ipc_flags_4_nil,
+      Elixir.Zeroconf.Bonjour.Wire.Frame.«prepend_ctrl_path/2»,
+      Elixir.Zeroconf.Bonjour.Wire.Header.«ipc_flag_noerrsd/0»,
+      Erlang.maps.«put/3», Erlang.maps.«update/3», Erlang.maps.«find/2»,
+      Lynx.Term.getMapKeys, Lynx.Term.mapPut, Lynx.Term.mapLookup,
+      integerSegment_u64_3, enc_upd1_payload, hw_u1a_e]
+  have hs4 : Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2» m3
+      (.tuple #[.atom "update_record", .atom "r1",
+        .map [(.atom "flags", .integer 0),
+          (.atom "rdata", .bitstring ⟨#[10, 0, 0, 3]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)),
+          (.atom "ttl", .integer 90)]]) =
+      .ok (.tuple #[m3, Lynx.Term.list [.tuple #[.atom "send",
+        bin ((u32BeBytes 1 ++ u32BeBytes upd2Body.length ++ u32BeBytes 4 ++ u32BeBytes 11 ++ [0, 0, 0, 0, 0, 0, 0, 3] ++ u32BeBytes 0) ++ upd2Body)]]]) := by
+    simp [m3, muxStd, op_r1_u, op_r2_0, rc1, rc2, u1,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2»,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«handle_update_record/3»,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«fetch_record_target/2»,
+      Elixir.Zeroconf.Bonjour.Wire.Frame.«encode_request/4»,
+      Elixir.Zeroconf.Bonjour.Wire.Frame.«encode_request/5»,
+      validate_ipc_flags_4_nil,
+      Elixir.Zeroconf.Bonjour.Wire.Frame.«prepend_ctrl_path/2»,
+      Elixir.Zeroconf.Bonjour.Wire.Header.«ipc_flag_noerrsd/0»,
+      Erlang.maps.«find/2»,
+      Lynx.Term.getMapKeys, Lynx.Term.mapLookup,
+      enc_upd2_payload, hw_u1b_e]
+    rfl
+  have hs5 : Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2» m3
+      (.tuple #[.atom "update_record", .atom "r2",
+        .map [(.atom "flags", .integer 0),
+          (.atom "rdata", .bitstring ⟨#[10, 0, 0, 2]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)),
+          (.atom "ttl", .integer 60)]]) =
+      .ok (.tuple #[m5, Lynx.Term.list [.tuple #[.atom "send",
+        bin ((u32BeBytes 1 ++ u32BeBytes upd1Body.length ++ u32BeBytes 4 ++ u32BeBytes 11 ++ [0, 0, 0, 0, 0, 0, 0, 4] ++ u32BeBytes 1) ++ upd1Body)]]]) := by
+    simp [m3, m5, muxStd, op_r1_u, op_r2_0, op_r2_u, rc1, rc2, u1, u2,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2»,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«handle_update_record/3»,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«fetch_record_target/2»,
+      Elixir.Zeroconf.Bonjour.Wire.Frame.«encode_request/4»,
+      Elixir.Zeroconf.Bonjour.Wire.Frame.«encode_request/5»,
+      validate_ipc_flags_4_nil,
+      Elixir.Zeroconf.Bonjour.Wire.Frame.«prepend_ctrl_path/2»,
+      Elixir.Zeroconf.Bonjour.Wire.Header.«ipc_flag_noerrsd/0»,
+      Erlang.maps.«put/3», Erlang.maps.«update/3», Erlang.maps.«find/2»,
+      Lynx.Term.getMapKeys, Lynx.Term.mapPut, Lynx.Term.mapLookup,
+      integerSegment_u64_4, enc_upd1_payload, hw_u2_e, cmp_ctx2_ctx1, cmp_ctx4_ctx3]
+  have hs6 : Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2» m5
+      (.tuple #[.atom "reply",
+        .map [(.atom "__struct__", .atom "Elixir.Zeroconf.Bonjour.Wire.Header"),
+          (.atom "datalen", .integer 0), (.atom "ipc_flags", .integer 0),
+          (.atom "version", .integer 1), (.atom "op", .integer 73),
+          (.atom "client_context", u1), (.atom "reg_index", .integer 0)],
+        .tuple #[.atom "async_error", .map [(.atom "flags", .integer 0), (.atom "interface_index", .integer 0), (.atom "error", .integer ez2)]]]) =
+      .ok (.tuple #[m5, Lynx.Term.list [.tuple #[.atom "deliver", .atom "r1", .tuple #[.atom "error", r2]]]]) := by
+    simp [m5, muxStd, rc1, rc2, u1, u2,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2»,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«handle_reply/3»,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«handle_record_update_error/3»,
+      Erlang.maps.«find/2», Lynx.Term.getMapKeys, Lynx.Term.mapLookup,
+      cmp_ctx3_ctx1, cmp_ctx3_ctx2, hr2]
+  have hs7 : Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2» m5
+      (.tuple #[.atom "reply",
+        .map [(.atom "__struct__", .atom "Elixir.Zeroconf.Bonjour.Wire.Header"),
+          (.atom "datalen", .integer 0), (.atom "ipc_flags", .integer 0),
+          (.atom "version", .integer 1), (.atom "op", .integer 73),
+          (.atom "client_context", u1), (.atom "reg_index", .integer 0)],
+        .tuple #[.atom "async_error", .map [(.atom "flags", .integer 0), (.atom "interface_index", .integer 0), (.atom "error", .integer ez1)]]]) =
+      .ok (.tuple #[m5, Lynx.Term.list [.tuple #[.atom "deliver", .atom "r1", .tuple #[.atom "error", r1]]]]) := by
+    simp [m5, muxStd, rc1, rc2, u1, u2,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2»,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«handle_reply/3»,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«handle_record_update_error/3»,
+      Erlang.maps.«find/2», Lynx.Term.getMapKeys, Lynx.Term.mapLookup,
+      cmp_ctx3_ctx1, cmp_ctx3_ctx2, hr1]
+  have hs8 : Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2» m5
+      (.tuple #[.atom "reply",
+        .map [(.atom "__struct__", .atom "Elixir.Zeroconf.Bonjour.Wire.Header"),
+          (.atom "datalen", .integer 0), (.atom "ipc_flags", .integer 0),
+          (.atom "version", .integer 1), (.atom "op", .integer 73),
+          (.atom "client_context", u2), (.atom "reg_index", .integer 0)],
+        .tuple #[.atom "async_error", .map [(.atom "flags", .integer 0), (.atom "interface_index", .integer 0), (.atom "error", .integer ez1)]]]) =
+      .ok (.tuple #[m5, Lynx.Term.list [.tuple #[.atom "deliver", .atom "r2", .tuple #[.atom "error", r1]]]]) := by
+    simp [m5, muxStd, rc1, rc2, u1, u2,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2»,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«handle_reply/3»,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«handle_record_update_error/3»,
+      Erlang.maps.«find/2», Lynx.Term.getMapKeys, Lynx.Term.mapLookup,
+      cmp_ctx4_ctx1, cmp_ctx4_ctx2, cmp_ctx4_ctx3, hr1]
+  have hs9 : Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2» m5 (.tuple #[.atom "cancel", .atom "r1"]) =
+      .ok (.tuple #[m9, Lynx.Term.list [.tuple #[.atom "send",
+        bin [0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]]]]) := by
+    have hdel_pu :
+        Elixir.Zeroconf.Bonjour.Machine.Mux.«delete_optional_key/2»
+          (.map [(u1, .tuple #[rc1, .atom "r1"]), (u2, .tuple #[rc2, .atom "r2"])]) u1 =
+        .ok (.map [(u2, .tuple #[rc2, .atom "r2"])]) := by
+      simp [Elixir.Zeroconf.Bonjour.Machine.Mux.«delete_optional_key/2», Erlang.maps.«remove/2», u1, u2]
+      dsimp only [bin]
+      simp
+      exact cmp_ctx3_ctx4
+    simp [m5, m9, muxStd, op_r1_u, op_r2_u, rec0, rec1, claim0, claim1, rc1, rc2, u1, u2, zctx,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2»,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«handle_cancel/2»,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«remove_operation/2»,
+      Elixir.Zeroconf.Bonjour.Wire.Frame.«encode_request/4»,
+      Elixir.Zeroconf.Bonjour.Wire.Frame.«encode_request/5»,
+      validate_ipc_flags_4_nil,
+      Elixir.Zeroconf.Bonjour.Wire.Frame.«prepend_ctrl_path/2»,
+      Elixir.Zeroconf.Bonjour.Wire.Header.«ipc_flag_noerrsd/0»,
+      Erlang.maps.«update/3», Erlang.maps.«find/2», Erlang.maps.«remove/2»,
+      Lynx.Term.getMapKeys, Lynx.Term.mapPut, Lynx.Term.mapLookup,
+      zero_eq_nil_false, hrem_p, hrem_w0, hrm_claim0, hdel_order, drop_children_nil,
+      cmp_ctx1_ctx2, hdel_pu]
+  have hs10 : Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2» m9
+      (.tuple #[.atom "reply",
+        .map [(.atom "__struct__", .atom "Elixir.Zeroconf.Bonjour.Wire.Header"),
+          (.atom "datalen", .integer 0), (.atom "ipc_flags", .integer 0),
+          (.atom "version", .integer 1), (.atom "op", .integer 73),
+          (.atom "client_context", u1), (.atom "reg_index", .integer 0)],
+        .tuple #[.atom "async_error", .map [(.atom "flags", .integer 0), (.atom "interface_index", .integer 0), (.atom "error", .integer ez1)]]]) =
+      .ok (.tuple #[m9, .nil]) := by
+    simp [m9, muxStd, rc2, u1, u2,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2»,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«handle_reply/3»,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«handle_record_update_error/3»,
+      Erlang.maps.«find/2», Lynx.Term.getMapKeys, Lynx.Term.mapLookup,
+      cmp_ctx3_ctx2, cmp_ctx3_ctx4]
+  have hs11 : Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2» m9 (.atom "eof") =
+      .ok (.tuple #[m11, Lynx.Term.list [.tuple #[.atom "deliver", .atom "r2", .tuple #[.atom "error", .atom "closed"]]]]) := by
+    simp [m9, m11, muxStd, op_r2_u, rc2,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2»,
+      Elixir.Zeroconf.Bonjour.Machine.Mux.«handle_eof/1»,
+      Erlang.lists.«reverse/1», list_append_nil_left,
+      Erlang.maps.«update/3», Lynx.Term.getMapKeys, Lynx.Term.mapPut,
+      hcoll1]
+  have hs12 : Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2» m11
+      (.tuple #[.atom "reply",
+        .map [(.atom "__struct__", .atom "Elixir.Zeroconf.Bonjour.Wire.Header"),
+          (.atom "datalen", .integer 0), (.atom "ipc_flags", .integer 0),
+          (.atom "version", .integer 1), (.atom "op", .integer 73),
+          (.atom "client_context", u2), (.atom "reg_index", .integer 0)],
+        .tuple #[.atom "async_error", .map [(.atom "flags", .integer 0), (.atom "interface_index", .integer 0), (.atom "error", .integer ez1)]]]) =
+      .ok (.tuple #[m11, .nil]) := by
+    simp [m11, muxStd, Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2», Lynx.Term.getMapKeys]
+  simp only [Elixir.Zeroconf.Bonjour.MuxLawsTest.«record_update_preserves_delayed_errors_and_isolates_cancel:ensures/2»,
+    Elixir.Zeroconf.Bonjour.Wire.Frame.«flag_unique/0»,
+    Elixir.Zeroconf.Bonjour.Wire.Frame.«flag_shared/0»,
+    pure, Except.pure, bind, Except.bind]
+  have hs1' : Elixir.Zeroconf.Bonjour.Machine.Mux.«step/2»
+      (.map [(.atom "__struct__", .atom "Elixir.Zeroconf.Bonjour.Machine.Mux"),
+        (.atom "claims", .nil), (.atom "next_context_id", .integer 1),
+        (.atom "next_reg_index", .integer 0), (.atom "op_order", .nil),
+        (.atom "operations", .map []), (.atom "pending_sync_ack", .atom "nil"),
+        (.atom "pending_updates", .map []), (.atom "phase", .atom "connected"),
+        (.atom "records", .map []), (.atom "refs", .map [])])
+      (.tuple #[.atom "register_record", .atom "r1",
+        .map [(.atom "flags", .integer 32), (.atom "interface_index", .integer 0),
+          (.atom "fullname", .bitstring ⟨#[100, 117, 112, 46, 108, 111, 99, 97, 108, 46]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)),
+          (.atom "rr_type", .integer 1), (.atom "rr_class", .integer 1),
+          (.atom "rdata", .bitstring ⟨#[10, 0, 0, 1]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)),
+          (.atom "ttl", .integer 60)]]) =
+      .ok (.tuple #[m1, Lynx.Term.list [.tuple #[.atom "send",
+        bin ((u32BeBytes 1 ++ u32BeBytes dupRecBody.length ++ u32BeBytes 4 ++ u32BeBytes 2 ++ [0, 0, 0, 0, 0, 0, 0, 1] ++ u32BeBytes 0) ++ dupRecBody)]]]) := hs1
+  have hgk_m3 :
+      Lynx.Term.getMapKeys [.atom "__struct__", .atom "next_context_id"] m3 =
+        [.atom "Elixir.Zeroconf.Bonjour.Machine.Mux", .integer 4] := rfl
+  have hgk_m11 :
+      Lynx.Term.getMapKeys [.atom "__struct__", .atom "pending_updates", .atom "phase"] m11 =
+        [.atom "Elixir.Zeroconf.Bonjour.Machine.Mux", .map [], .atom "closed"] := rfl
+  rw [hs1']; simp only [Lynx.Term.list]
+  rw [hs2]; simp only [Lynx.Term.list, List.append_assoc, List.cons_append, List.nil_append, hw_r1_t, hw_r2_t, getMapKeys_hdr_ctx]
+  rw [hs3]; simp only [Lynx.Term.list, hgk_m3]
+  rw [hs4]; simp only [Lynx.Term.list, hgk_m3]
+  rw [hs5]; simp only [Lynx.Term.list, List.append_assoc, List.cons_append, List.nil_append, hw_u1a_t, hw_u1b_t, hw_u2_t, getMapKeys_hdr_ctx]
+  rw [hs6]; simp only [Lynx.Term.list]
+  rw [hs7]; simp only [Lynx.Term.list]
+  rw [hs8]; simp only [Lynx.Term.list]
+  rw [hs9]; simp only [Lynx.Term.list]
+  rw [hs10]; simp only
+  rw [hs11]; simp only [Lynx.Term.list, hgk_m11]
+  rw [hs12]; simp only
+  simp [hr1, hr2]
+  exact ⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩
+
 end MuxProofs

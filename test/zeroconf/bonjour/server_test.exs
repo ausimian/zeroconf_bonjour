@@ -359,6 +359,183 @@ defmodule Zeroconf.Bonjour.ServerTest do
       assert :ok = Server.cancel(server, rec_ref2)
     end
 
+    test "preserves delayed and reversed-order async errors across back-to-back record updates" do
+      {server, transport} = start_connected_server()
+
+      rec_params = %{
+        flags: Frame.flag_unique(),
+        interface_index: 4,
+        fullname: "updates.local.",
+        rr_type: 1,
+        rr_class: 1,
+        rdata: <<192, 168, 1, 50>>,
+        ttl: 120
+      }
+
+      {:ok, rec_ref} = Server.register_record(server, rec_params)
+      {:ok, reg_wire} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, %Header{op: 2, reg_index: reg_idx, client_context: reg_ctx}, _} =
+        Frame.decode_frame(reg_wire)
+
+      {:ok, ack} =
+        Frame.encode_reply(
+          {:reg_record_reply, %{flags: 0, interface_index: 4, error: 0}},
+          reg_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, ack)
+      assert_receive {:bonjour, ^rec_ref, {:reg_record_reply, %{error: 0}}}
+
+      # Two back-to-back updates both return :ok once written to the transport.
+      assert :ok =
+               Server.update_record(server, rec_ref, %{flags: 0, rdata: <<10, 0, 0, 1>>, ttl: 60})
+
+      assert :ok =
+               Server.update_record(server, rec_ref, %{flags: 0, rdata: <<10, 0, 0, 2>>, ttl: 90})
+
+      {:ok, upd1_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, upd2_wire} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, %Header{op: 11, reg_index: ^reg_idx, client_context: ctx1}, _} =
+        Frame.decode_frame(upd1_wire)
+
+      {:ok, %Header{op: 11, reg_index: ^reg_idx, client_context: ctx2}, _} =
+        Frame.decode_frame(upd2_wire)
+
+      # Deliver async errors in reversed order (second update's error first, then first update's).
+      {:ok, err2} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: -65_539}},
+          ctx2
+        )
+
+      {:ok, err1} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}},
+          ctx1
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, err2 <> err1)
+
+      assert_receive {:bonjour, ^rec_ref, {:error, :no_memory}}
+      assert_receive {:bonjour, ^rec_ref, {:error, :bad_param}}
+
+      # Record stays active and accepts further updates cleanly.
+      assert :ok =
+               Server.update_record(server, rec_ref, %{flags: 0, rdata: <<10, 0, 0, 3>>, ttl: 120})
+
+      assert {:ok, _upd3_wire} = FakeTransport.peer_recv(transport, 1)
+      assert :ok = Server.cancel(server, rec_ref)
+    end
+
+    test "isolates update errors across independent owners, cancellation, and disconnect" do
+      {server, transport} = start_connected_server()
+      parent = self()
+
+      owner1 =
+        spawn_link(fn ->
+          forward_bonjour_loop(parent, :owner1)
+        end)
+
+      owner2 =
+        spawn_link(fn ->
+          forward_bonjour_loop(parent, :owner2)
+        end)
+
+      rec1_params = %{
+        flags: Frame.flag_unique(),
+        interface_index: 4,
+        fullname: "owner1.local.",
+        rr_type: 1,
+        rr_class: 1,
+        rdata: <<10, 0, 1, 1>>,
+        ttl: 120
+      }
+
+      rec2_params = %{rec1_params | fullname: "owner2.local.", rdata: <<10, 0, 2, 1>>}
+
+      {:ok, ref1} = Server.register_record(server, rec1_params, owner: owner1)
+      {:ok, _reg1_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, ref2} = Server.register_record(server, rec2_params, owner: owner2)
+      {:ok, _reg2_wire} = FakeTransport.peer_recv(transport, 1)
+
+      # Interleaved updates on independent refs.
+      assert :ok =
+               Server.update_record(server, ref1, %{flags: 0, rdata: <<10, 0, 1, 2>>, ttl: 60})
+
+      assert :ok =
+               Server.update_record(server, ref2, %{flags: 0, rdata: <<10, 0, 2, 2>>, ttl: 60})
+
+      assert :ok =
+               Server.update_record(server, ref1, %{flags: 0, rdata: <<10, 0, 1, 3>>, ttl: 60})
+
+      {:ok, u1a_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, u2a_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, u1b_wire} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, %Header{client_context: ctx1a}, _} = Frame.decode_frame(u1a_wire)
+      {:ok, %Header{client_context: ctx2a}, _} = Frame.decode_frame(u2a_wire)
+      {:ok, %Header{client_context: ctx1b}, _} = Frame.decode_frame(u1b_wire)
+
+      assert ctx1a != ctx2a
+      assert ctx1b != ctx2a
+
+      # Reversed & interleaved error delivery: each owner receives only its own ref's errors.
+      {:ok, e2} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}},
+          ctx2a
+        )
+
+      {:ok, e1b} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: -65_539}},
+          ctx1b
+        )
+
+      {:ok, e1a} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: -65_543}},
+          ctx1a
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, e2 <> e1b <> e1a)
+
+      assert_receive {:forwarded, :owner2, {:bonjour, ^ref2, {:error, :bad_param}}}
+      assert_receive {:forwarded, :owner1, {:bonjour, ^ref1, {:error, :no_memory}}}
+      assert_receive {:forwarded, :owner1, {:bonjour, ^ref1, {:error, :bad_flags}}}
+      refute_receive {:forwarded, :owner1, {:bonjour, ^ref2, _}}, 50
+      refute_receive {:forwarded, :owner2, {:bonjour, ^ref1, _}}, 50
+
+      # Cancel ref1, then send a late error on ref1's update context: neither owner receives it.
+      assert :ok = Server.cancel(server, ref1)
+      {:ok, _rem1} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, late_e1} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}},
+          ctx1a
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, late_e1)
+      # Synchronize via ref2 error to ensure late_e1 was processed.
+      :ok = FakeTransport.peer_send(transport, 1, e2)
+
+      assert_receive {:forwarded, :owner2, {:bonjour, ^ref2, {:error, :bad_param}}}
+      refute_receive {:forwarded, :owner1, _}, 50
+      refute_receive {:forwarded, :owner2, {:bonjour, ^ref1, _}}, 50
+
+      # Disconnect notifies only remaining active owner2 and rejects subsequent updates.
+      :ok = FakeTransport.peer_close(transport, 1)
+      assert_receive {:forwarded, :owner2, {:bonjour, ^ref2, {:error, :closed}}}
+      assert_receive {:bonjour_closed, ^server, :closed}
+      refute_receive {:forwarded, :owner1, _}, 50
+
+      assert {:error, :closed} =
+               Server.update_record(server, ref2, %{flags: 0, rdata: <<10, 0, 2, 9>>, ttl: 60})
+    end
+
     test "supports service TXT updates and add_record child lifecycle" do
       {server, transport} = start_connected_server()
 
@@ -547,6 +724,14 @@ defmodule Zeroconf.Bonjour.ServerTest do
       assert_receive {:bonjour, ^r1, {:error, :closed}}
       assert_receive {:bonjour_closed, ^server, {:framing_error, {:invalid_version, 99}}}
       assert FakeTransport.conn_closed?(transport, 1)
+    end
+  end
+
+  defp forward_bonjour_loop(parent, tag) do
+    receive do
+      {:bonjour, _ref, _event} = msg ->
+        send(parent, {:forwarded, tag, msg})
+        forward_bonjour_loop(parent, tag)
     end
   end
 end

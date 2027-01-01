@@ -171,6 +171,13 @@ defmodule Zeroconf.Bonjour.Server do
 
   @doc """
   Updates the default TXT record (`TXT_RECORD_INDEX`) of a registered service.
+
+  Returning `:ok` guarantees only that the `update_record_request` frame (with
+  `IPC_FLAGS_NOERRSD`) was encoded and written to the `mDNSResponder` socket,
+  not that the daemon accepted or applied the update. `mDNSResponder` sends no
+  reply on success; asynchronous daemon rejections arrive at the service's
+  watcher as `{:bonjour, service_ref, {:error, reason}}` while keeping the
+  service registration active.
   """
   @spec update_service_txt(
           GenServer.server(),
@@ -193,6 +200,20 @@ defmodule Zeroconf.Bonjour.Server do
   @doc """
   Updates `rdata` and `ttl` for a registered record (`reg_record` or
   `add_record`).
+
+  Returning `:ok` guarantees only that the `update_record_request` frame (with
+  `IPC_FLAGS_NOERRSD`) was encoded and written to the `mDNSResponder` socket,
+  not that the daemon accepted or applied the update. `mDNSResponder` sends no
+  reply on success; asynchronous daemon rejections arrive at the record's
+  watcher as `{:bonjour, rec_ref, {:error, reason}}` while keeping the record
+  registration active.
+
+  For standalone `reg_record` handles, `Zeroconf.Bonjour.Machine.Mux` allocates
+  one stable per-record update `client_context` on the first update and reuses
+  it across subsequent updates until cancellation, fatal registration error, or
+  disconnect. This bounds update-routing state to O(1) per active updated
+  record while preserving delayed or reordered errors across back-to-back
+  updates.
   """
   @spec update_record(GenServer.server(), reference(), map(), timeout()) ::
           :ok | {:error, term()}
