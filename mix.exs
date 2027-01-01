@@ -15,7 +15,7 @@ defmodule ZeroconfBonjour.MixProject do
       consolidate_protocols: Mix.env() != :test,
       start_permanent: Mix.env() == :prod,
       description:
-        "macOS mDNSResponder Unix domain socket backend for Zeroconf using Erlang :socket, backed by Lean 4 formal proofs via Lynx.",
+        "macOS mDNSResponder Unix domain socket backend for Zeroconf using Erlang :socket.",
       source_url: @source_url,
       homepage_url: @source_url,
       package: package(),
