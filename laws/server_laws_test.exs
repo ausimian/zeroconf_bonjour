@@ -842,13 +842,39 @@ defmodule Zeroconf.Bonjour.ServerLawServiceChildUpdatesClient do
     {:ok, svc_wire} = ServerLawTransport.peer_recv(transport)
     {:ok, %Header{op: 5, client_context: svc_ctx}, _} = Frame.decode_frame(svc_wire)
 
+    # Pre-confirmation service mutations must be rejected with :invalid_state without sending.
+    {:error, :invalid_state} =
+      Server.update_service_txt(server, svc_ref, <<1, "x">>, 0, :infinity)
+
+    {:error, :invalid_state} = Server.add_record(server, svc_ref, @child_params, [], :infinity)
+
+    # Confirm registration via reg_service_reply(error: 0).
+    {:ok, svc_ok} =
+      Frame.encode_reply(
+        {:reg_service_reply,
+         %{
+           flags: Frame.flag_add(),
+           interface_index: 0,
+           error: 0,
+           name: "App",
+           regtype: "_http._tcp.",
+           domain: "local."
+         }},
+        svc_ctx
+      )
+
+    :ok = ServerLawTransport.peer_send(transport, svc_ok)
+
+    receive do
+      {:bonjour, ^svc_ref, {:reg_service_reply, %{error: 0}}} -> :ok
+    end
+
     # Mismatched owner (launcher != self()) must be rejected with :owner_mismatch without sending.
     {:error, :owner_mismatch} =
       Server.add_record(server, svc_ref, @child_params, [owner: launcher], :infinity)
 
     # Matching owner succeeds.
     {:ok, child_ref} = Server.add_record(server, svc_ref, @child_params, [], :infinity)
-    {:ok, _add_wire} = ServerLawTransport.peer_recv(transport)
 
     # Two consecutive child updates after add_record transition to :ambiguous and deliver both
     # errors in strict arrival order on svc_ref (same owner) without removing child_ref.

@@ -742,8 +742,23 @@ defmodule Zeroconf.Bonjour.Machine.MuxTest do
       {m1, [{:send, svc_frame}]} = Mux.step(m0, {:open, :svc1, svc})
       {:ok, svc_hdr, _} = Frame.decode_frame(svc_frame)
 
+      {m1_reg, [{:deliver, :svc1, {:reg_service_reply, %{error: 0}}}]} =
+        Mux.step(
+          m1,
+          {:reply, %Header{op: 65, client_context: svc_hdr.client_context},
+           {:reg_service_reply,
+            %{
+              flags: 2,
+              interface_index: 0,
+              error: 0,
+              name: "App",
+              regtype: "_http._tcp.",
+              domain: "local."
+            }}}
+        )
+
       # Update service TXT with empty binary normalizes to <<0>>
-      {m2, [{:send, upd_frame}]} = Mux.step(m1, {:update_service_txt, :svc1, <<>>, 120})
+      {m2, [{:send, upd_frame}]} = Mux.step(m1_reg, {:update_service_txt, :svc1, <<>>, 120})
       {:ok, upd_hdr, {:update_record, %{rdata: <<0>>, ttl: 120}}} = Frame.decode_frame(upd_frame)
       assert upd_hdr.client_context == svc_hdr.client_context
       assert upd_hdr.reg_index == Header.txt_record_index()
@@ -787,9 +802,24 @@ defmodule Zeroconf.Bonjour.Machine.MuxTest do
       {m1, [{:send, svc_frame}]} = Mux.step(m0, {:open, :svc1, svc})
       {:ok, svc_hdr, _} = Frame.decode_frame(svc_frame)
 
-      {m2, [{:send, _add_frame}]} =
+      {m1_reg, [{:deliver, :svc1, {:reg_service_reply, %{error: 0}}}]} =
         Mux.step(
           m1,
+          {:reply, %Header{op: 65, client_context: svc_hdr.client_context},
+           {:reg_service_reply,
+            %{
+              flags: 2,
+              interface_index: 0,
+              error: 0,
+              name: "App",
+              regtype: "_http._tcp.",
+              domain: "local."
+            }}}
+        )
+
+      {m2, [{:send, _add_frame}]} =
+        Mux.step(
+          m1_reg,
           {:add_record, :svc1, :reusable_ref,
            %{flags: 0, rr_type: 16, rdata: <<1, "x">>, ttl: 60}}
         )
@@ -1207,6 +1237,56 @@ defmodule Zeroconf.Bonjour.Machine.MuxTest do
                  u_after_65th,
                  {:update_record, :child_b, %{flags: 0, rdata: <<1, "z">>, ttl: 60}}
                )
+    end
+
+    test "rejects service mutations before reg_service_reply and cleanly removes unconfirmed service on collision" do
+      m0 = connected_mux()
+
+      svc =
+        {:reg_service,
+         %{
+           flags: Frame.flag_no_auto_rename(),
+           interface_index: 0,
+           name: "Pending",
+           regtype: "_http._tcp",
+           domain: "local",
+           host: "",
+           port: 4000,
+           txt_record: <<>>
+         }}
+
+      {m1, [{:send, svc_frame}]} = Mux.step(m0, {:open, :svc1, svc})
+      {:ok, svc_hdr, _} = Frame.decode_frame(svc_frame)
+
+      child_params = %{flags: 0, rr_type: 16, rdata: <<1, "b">>, ttl: 60}
+
+      # Pre-confirmation TXT update and add_record are rejected without mutating state or sending frames.
+      assert {^m1, [{:deliver, :svc1, {:error, :invalid_state}}]} =
+               Mux.step(m1, {:update_service_txt, :svc1, <<1, "1">>, 0})
+
+      assert {^m1, [{:deliver, :child_b, {:error, :invalid_state}}]} =
+               Mux.step(m1, {:add_record, :svc1, :child_b, child_params})
+
+      # Initial registration collision cancels and removes the unconfirmed service cleanly.
+      {m2, actions} =
+        Mux.step(
+          m1,
+          {:reply, %Header{op: 73, client_context: svc_hdr.client_context, reg_index: 0},
+           {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_name_conflict()}}}
+        )
+
+      assert [{:send, cancel_frame}, {:deliver, :svc1, {:error, :collision}}] = actions
+
+      assert {:ok, %Header{op: 63, client_context: ctx}, :cancel} =
+               Frame.decode_frame(cancel_frame)
+
+      assert ctx == svc_hdr.client_context
+      assert m2.operations == %{}
+      assert m2.refs == %{}
+
+      # Subsequent add_record on the failed service rejects with :bad_reference.
+      assert {^m2, [{:deliver, :child_b, {:error, :bad_reference}}]} =
+               Mux.step(m2, {:add_record, :svc1, :child_b, child_params})
     end
   end
 

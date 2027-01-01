@@ -152,8 +152,11 @@ defmodule Zeroconf.Bonjour.Server do
   end
 
   @doc """
-  Adds an auxiliary record (`add_record_request`) attached to a previously
+  Adds an auxiliary record (`add_record_request`) attached to a confirmed
   registered service reference.
+
+  Returns `{:error, :invalid_state}` if the parent service has not yet received
+  a successful `reg_service_reply`.
 
   Because `mDNSResponder` requires the parent service's `client_context` for
   all subordinate `add_record`, `update_record`, and `remove_record` requests
@@ -178,7 +181,11 @@ defmodule Zeroconf.Bonjour.Server do
   end
 
   @doc """
-  Updates the default TXT record (`TXT_RECORD_INDEX`) of a registered service.
+  Updates the default TXT record (`TXT_RECORD_INDEX`) of a confirmed registered
+  service.
+
+  Returns `{:error, :invalid_state}` if the service has not yet received a
+  successful `reg_service_reply`.
 
   Returning `:ok` guarantees only that the `update_record_request` frame (with
   `IPC_FLAGS_NOERRSD`) was encoded and written to the `mDNSResponder` socket,
@@ -844,7 +851,7 @@ defmodule Zeroconf.Bonjour.Server do
          owner
        ) do
     with {:ok, {:op, ctx}} <- Map.fetch(mux.refs, service_ref),
-         {:ok, %{kind: :reg_service}} <- Map.fetch(mux.operations, ctx),
+         {:ok, %{kind: :reg_service, registered?: true}} <- Map.fetch(mux.operations, ctx),
          {:ok, service_owner} <- Map.fetch(state.watchers, service_ref) do
       if service_owner === owner, do: :ok, else: {:error, :owner_mismatch}
     else

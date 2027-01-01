@@ -941,6 +941,52 @@ defmodule Zeroconf.Bonjour.ServerTest do
       assert :ok = Server.stop(s3)
     end
 
+    test "rejects pre-registration service mutations and cleanly cancels unconfirmed service on initial collision" do
+      {server, transport} = start_connected_server()
+
+      svc_req =
+        {:reg_service,
+         %{
+           flags: Frame.flag_no_auto_rename(),
+           interface_index: 0,
+           name: "PreReg",
+           regtype: "_http._tcp",
+           domain: "local",
+           host: "",
+           port: 4000,
+           txt_record: <<>>
+         }}
+
+      {:ok, svc_ref} = Server.open(server, svc_req)
+      {:ok, svc_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 5, client_context: svc_ctx}, _} = Frame.decode_frame(svc_wire)
+
+      child_params = %{flags: 0, rr_type: 16, rdata: <<1, "b">>, ttl: 60}
+
+      # Before reg_service_reply arrives, TXT updates and add_record fail with :invalid_state.
+      assert {:error, :invalid_state} = Server.update_service_txt(server, svc_ref, <<1, "1">>, 0)
+      assert {:error, :invalid_state} = Server.add_record(server, svc_ref, child_params)
+
+      # Initial registration collision cancels and removes the service cleanly.
+      {:ok, conflict_frame} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_name_conflict()}},
+          svc_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, conflict_frame)
+      assert_receive {:bonjour, ^svc_ref, {:error, :collision}}
+
+      assert {:ok, cancel_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^svc_ctx}, :cancel} =
+               Frame.decode_frame(cancel_wire)
+
+      # Subsequent add_record on the removed service returns :bad_reference.
+      assert {:error, :bad_reference} = Server.add_record(server, svc_ref, child_params)
+      assert :ok = Server.stop(server)
+    end
+
     test "filters non-A/AAAA and per-family NoSuchRecord addrinfo replies" do
       {server, transport} = start_connected_server()
 

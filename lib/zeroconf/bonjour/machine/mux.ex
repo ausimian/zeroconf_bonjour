@@ -14,12 +14,16 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
       so delayed or reordered asynchronous update errors remain observable with
       O(1) bookkeeping per active updated record; and
     - exact-count single-target mutation tracking (capped at 64) for
-      service-attached mutations sharing the parent service's `client_context`,
-      transitioning permanently to `:ambiguous` whenever a non-clean mutation
-      target change, child update after `add_record`, child removal, or count
-      overflow (> 64) occurs, so `last_mutation` only returns to `nil` when
-      zero unconfirmed mutations remain and ambiguous errors always route to
-      the parent service reference without removing any child record.
+      confirmed `reg_service` mutations sharing the parent service's
+      `client_context` (rejecting `add_record` and `update_service_txt` with
+      `:invalid_state` until `reg_service_reply` confirms `error: 0`, so
+      pre-registration `async_error_op` replies always cancel and remove the
+      service cleanly), transitioning permanently to `:ambiguous` whenever a
+      non-clean mutation target change, child update after `add_record`, child
+      removal, or count overflow (> 64) occurs, so `last_mutation` only returns
+      to `nil` when zero unconfirmed mutations remain and ambiguous errors
+      always route to the parent service reference without removing any child
+      record.
   - Local uniqueness enforcement across active `Unique` / `KnownUnique`
     `reg_record_request` registrations sharing a connection (working around
     `mDNSResponder` assigning `rr->RRSet = (uintptr_t)request->sd`).
@@ -539,8 +543,8 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
                 {mux, [{:deliver, rec_ref, {:error, reason}}]}
             end
 
-          :error ->
-            {mux, [{:deliver, rec_ref, {:error, :bad_reference}}]}
+          {:error, reason} ->
+            {mux, [{:deliver, rec_ref, {:error, reason}}]}
         end
     end
   end
@@ -578,8 +582,8 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
             {mux, [{:deliver, service_ref, {:error, reason}}]}
         end
 
-      :error ->
-        {mux, [{:deliver, service_ref, {:error, :bad_reference}}]}
+      {:error, reason} ->
+        {mux, [{:deliver, service_ref, {:error, reason}}]}
     end
   end
 
@@ -711,12 +715,13 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
     case Map.fetch(mux.refs, service_ref) do
       {:ok, {:op, ctx}} ->
         case Map.fetch(mux.operations, ctx) do
-          {:ok, %{kind: :reg_service} = op} -> {:ok, ctx, op}
-          _ -> :error
+          {:ok, %{kind: :reg_service, registered?: true} = op} -> {:ok, ctx, op}
+          {:ok, %{kind: :reg_service, registered?: false}} -> {:error, :invalid_state}
+          _ -> {:error, :bad_reference}
         end
 
       _ ->
-        :error
+        {:error, :bad_reference}
     end
   end
 
@@ -791,9 +796,6 @@ defmodule Zeroconf.Bonjour.Machine.Mux do
   defp handle_reply(mux, %Header{client_context: ctx}, {:async_error, %{error: err}}) do
     case Map.fetch(mux.operations, ctx) do
       {:ok, %{kind: :reg_service, registered?: true} = op} ->
-        handle_service_mutation_error(mux, ctx, op, err)
-
-      {:ok, %{kind: :reg_service, last_mutation: mut} = op} when not is_nil(mut) ->
         handle_service_mutation_error(mux, ctx, op, err)
 
       {:ok, %{kind: :reg_record} = op} ->
