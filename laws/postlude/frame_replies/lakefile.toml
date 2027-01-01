@@ -1,0 +1,20 @@
+name = "ZeroconfBonjourFrameReplies"
+defaultTargets = ["FrameReplyProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Zeroconf.Bonjour.WireLawsTest/laws-Frame.Replies"
+leanOptions = { linter.unusedVariables = false }
+roots = [
+  "Elixir.Zeroconf.Bonjour.Wire.Header",
+  "Elixir.Zeroconf.Bonjour.Wire.Frame",
+  "Elixir.Zeroconf.Bonjour.WireLawsTest"
+]
+
+[[lean_lib]]
+name = "FrameReplyProofs"
+roots = ["FrameReplyProofs"]

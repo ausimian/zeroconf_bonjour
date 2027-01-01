@@ -5,7 +5,11 @@
 # and stable can be listed here to exclude only those files from
 # cyclomatic-complexity and nesting checks while enforcing strict defaults
 # everywhere else.
-lynx_verified_files = []
+lynx_verified_files = [
+  "lib/zeroconf/bonjour/wire/header.ex",
+  "lib/zeroconf/bonjour/wire/frame.ex",
+  "lib/zeroconf/bonjour/machine/mux.ex"
+]
 
 %{
   configs: [

@@ -1,0 +1,22 @@
+name = "ZeroconfBonjourDeframer"
+defaultTargets = ["DeframerProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Erlang"
+srcDir = "../../../tmp/Zeroconf.Bonjour.WireLawsTest/laws-Deframer"
+leanOptions = { linter.unusedVariables = false }
+globs = ["Erlang.+"]
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Zeroconf.Bonjour.WireLawsTest/laws-Deframer"
+leanOptions = { linter.unusedVariables = false }
+globs = ["Elixir.+"]
+
+[[lean_lib]]
+name = "DeframerProofs"
+roots = ["DeframerProofs"]
