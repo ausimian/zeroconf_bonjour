@@ -152,8 +152,19 @@ defmodule Zeroconf.Bonjour.Server do
   end
 
   @doc """
-  Adds an auxiliary record (`add_record_request`) attached to a previously
+  Adds an auxiliary record (`add_record_request`) attached to a confirmed
   registered service reference.
+
+  Returns `{:error, :invalid_state}` if the parent service has not yet received
+  a successful `reg_service_reply`.
+
+  Because `mDNSResponder` requires the parent service's `client_context` for
+  all subordinate `add_record`, `update_record`, and `remove_record` requests
+  and leaves `reg_index = 0` in `async_error_op` replies, an auxiliary record
+  shares its parent service's daemon error channel and must share the parent
+  service's `:owner` process. Attempting to attach a child record with a
+  different `:owner` (including calling from another process without specifying
+  the parent service's `:owner`) returns `{:error, :owner_mismatch}`.
   """
   @spec add_record(GenServer.server(), reference(), map(), keyword(), timeout()) ::
           {:ok, reference()} | {:error, term()}
@@ -170,7 +181,18 @@ defmodule Zeroconf.Bonjour.Server do
   end
 
   @doc """
-  Updates the default TXT record (`TXT_RECORD_INDEX`) of a registered service.
+  Updates the default TXT record (`TXT_RECORD_INDEX`) of a confirmed registered
+  service.
+
+  Returns `{:error, :invalid_state}` if the service has not yet received a
+  successful `reg_service_reply`.
+
+  Returning `:ok` guarantees only that the `update_record_request` frame (with
+  `IPC_FLAGS_NOERRSD`) was encoded and written to the `mDNSResponder` socket,
+  not that the daemon accepted or applied the update. `mDNSResponder` sends no
+  reply on success; asynchronous daemon rejections arrive at the service's
+  watcher as `{:bonjour, service_ref, {:error, reason}}` while keeping the
+  service registration active.
   """
   @spec update_service_txt(
           GenServer.server(),
@@ -193,6 +215,33 @@ defmodule Zeroconf.Bonjour.Server do
   @doc """
   Updates `rdata` and `ttl` for a registered record (`reg_record` or
   `add_record`).
+
+  Returning `:ok` guarantees only that the `update_record_request` frame (with
+  `IPC_FLAGS_NOERRSD`) was encoded and written to the `mDNSResponder` socket,
+  not that the daemon accepted or applied the update. `mDNSResponder` sends no
+  reply on success; asynchronous daemon rejections arrive at the owner process
+  without tearing down the underlying registration:
+
+    * For standalone `reg_record` handles, `Zeroconf.Bonjour.Machine.Mux`
+      allocates one stable per-record update `client_context` on the first
+      update and reuses it across subsequent updates until cancellation, fatal
+      registration error, or disconnect. This bounds update-routing state to
+      O(1) per active updated record, delivers all delayed or reordered errors
+      as `{:bonjour, rec_ref, {:error, reason}}`, and drops late errors after
+      cancellation or disconnect.
+    * For service-attached `add_record` handles (which share the parent
+      service's `client_context` and `:owner`, enforced by `add_record/5`),
+      `Zeroconf.Bonjour.Machine.Mux` only keeps single-target attribution while
+      an exact, bounded count (up to 64) of mutations from the clean (`nil`)
+      state is tracked—so `last_mutation` can return to `nil` only when zero
+      unconfirmed mutations remain. Because `mDNSResponder` sends no success
+      acks and omits `reg_index` in `async_error_op` replies, any subsequent
+      mutation on a non-`nil` service state that switches targets, updates a
+      child after `add_record/5`, removes a child, or exceeds the 64-mutation
+      exact-count cap transitions the service permanently to `:ambiguous`,
+      routing all subsequent daemon errors to
+      `{:bonjour, service_ref, {:error, reason}}` on the same owner without
+      removing or invalidating any child record.
   """
   @spec update_record(GenServer.server(), reference(), map(), timeout()) ::
           :ok | {:error, term()}
@@ -337,7 +386,13 @@ defmodule Zeroconf.Bonjour.Server do
       when is_map(params) and is_list(opts) do
     case resolve_owner(opts, caller_pid) do
       {:ok, owner} ->
-        dispatch_open_op(state, rec_ref, owner, {:add_record, service_ref, rec_ref, params})
+        case check_service_owner(state, service_ref, owner) do
+          :ok ->
+            dispatch_open_op(state, rec_ref, owner, {:add_record, service_ref, rec_ref, params})
+
+          {:error, reason} ->
+            {:reply, {:error, reason}, state}
+        end
 
       {:error, reason} ->
         {:reply, {:error, reason}, state}
@@ -789,6 +844,22 @@ defmodule Zeroconf.Bonjour.Server do
   defp delete_child_watchers(watchers, [{_reg_index, child_ref} | rest]) do
     delete_child_watchers(Map.delete(watchers, child_ref), rest)
   end
+
+  defp check_service_owner(
+         %__MODULE__{mux: %Mux{phase: :connected} = mux} = state,
+         service_ref,
+         owner
+       ) do
+    with {:ok, {:op, ctx}} <- Map.fetch(mux.refs, service_ref),
+         {:ok, %{kind: :reg_service, registered?: true}} <- Map.fetch(mux.operations, ctx),
+         {:ok, service_owner} <- Map.fetch(state.watchers, service_ref) do
+      if service_owner === owner, do: :ok, else: {:error, :owner_mismatch}
+    else
+      _other -> :ok
+    end
+  end
+
+  defp check_service_owner(_state, _service_ref, _owner), do: :ok
 
   # ---------------------------------------------------------------------------
   # Plain-recursion option helpers (Lynx-friendly; no Keyword/Enum dispatch)

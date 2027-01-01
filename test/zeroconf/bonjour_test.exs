@@ -287,6 +287,211 @@ defmodule Zeroconf.BonjourTest do
       assert {:ok, _ref} = Task.await(task, 2_000)
     end
 
+    test "back-to-back update_record preserves delayed and reversed-order async errors" do
+      {zc, transport} = start_zeroconf_bonjour()
+      owner = self()
+
+      rec = %Record{
+        name: "upd-errors.local",
+        type: :txt,
+        rdata: <<3, "v=0">>,
+        ttl: 120,
+        interface_index: 4
+      }
+
+      reg_task = Task.async(fn -> Zeroconf.register_record(zc, rec, owner: owner) end)
+      {:ok, reg_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 2, client_context: reg_ctx}, _} = Frame.decode_frame(reg_wire)
+
+      {:ok, ack} =
+        Frame.encode_reply(
+          {:reg_record_reply, %{flags: 0, interface_index: 4, error: 0}},
+          reg_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, ack)
+      assert {:ok, ref} = Task.await(reg_task, 2_000)
+
+      # Two back-to-back updates both return :ok once written to mDNSResponder.
+      assert :ok = Zeroconf.update_record(zc, ref, <<3, "v=1">>, ttl: 60)
+      assert :ok = Zeroconf.update_record(zc, ref, <<3, "v=2">>, ttl: 90)
+
+      {:ok, wire1} = FakeTransport.peer_recv(transport, 1)
+      {:ok, wire2} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, %Header{op: 11, client_context: ctx1}, _} = Frame.decode_frame(wire1)
+      {:ok, %Header{op: 11, client_context: ctx2}, _} = Frame.decode_frame(wire2)
+
+      # Send async errors in reversed order: second update's error first, then first update's.
+      {:ok, err2} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: -65_539}},
+          ctx2
+        )
+
+      {:ok, err1} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}},
+          ctx1
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, err2 <> err1)
+
+      assert_receive {:zeroconf, ^ref,
+                      {:error, %Error{reason: :daemon_error, detail: first_detail}}},
+                     2_000
+
+      assert_receive {:zeroconf, ^ref,
+                      {:error, %Error{reason: :daemon_error, detail: second_detail}}},
+                     2_000
+
+      assert [first_detail, second_detail] == [:no_memory, :bad_param]
+
+      assert :ok = Zeroconf.cancel(zc, ref)
+    end
+
+    @tag capture_log: true
+    test "update_record isolates errors across independent owners, cancellation, and disconnect" do
+      Process.flag(:trap_exit, true)
+      {zc, transport} = start_zeroconf_bonjour()
+      parent = self()
+
+      owner1 =
+        spawn_link(fn ->
+          forward_zeroconf_loop(parent, :owner1)
+        end)
+
+      owner2 =
+        spawn_link(fn ->
+          forward_zeroconf_loop(parent, :owner2)
+        end)
+
+      reg1_task =
+        Task.async(fn ->
+          Zeroconf.register_alias(zc, "upd-o1.local", {10, 0, 1, 1},
+            interface_index: 4,
+            owner: owner1
+          )
+        end)
+
+      {:ok, reg1_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 2, client_context: reg1_ctx}, _} = Frame.decode_frame(reg1_wire)
+
+      {:ok, ack1} =
+        Frame.encode_reply(
+          {:reg_record_reply, %{flags: 0, interface_index: 4, error: 0}},
+          reg1_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, ack1)
+      assert {:ok, ref1} = Task.await(reg1_task, 2_000)
+
+      reg2_task =
+        Task.async(fn ->
+          Zeroconf.register_alias(zc, "upd-o2.local", {10, 0, 2, 1},
+            interface_index: 4,
+            owner: owner2
+          )
+        end)
+
+      {:ok, reg2_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 2, client_context: reg2_ctx}, _} = Frame.decode_frame(reg2_wire)
+
+      {:ok, ack2} =
+        Frame.encode_reply(
+          {:reg_record_reply, %{flags: 0, interface_index: 4, error: 0}},
+          reg2_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, ack2)
+      assert {:ok, ref2} = Task.await(reg2_task, 2_000)
+
+      # Interleaved updates across ref1 and ref2.
+      assert :ok = Zeroconf.update_record(zc, ref1, <<10, 0, 1, 2>>, ttl: 60)
+      assert :ok = Zeroconf.update_record(zc, ref2, <<10, 0, 2, 2>>, ttl: 60)
+      assert :ok = Zeroconf.update_record(zc, ref1, <<10, 0, 1, 3>>, ttl: 60)
+
+      {:ok, u1a_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, u2a_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, u1b_wire} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, %Header{client_context: ctx1a}, _} = Frame.decode_frame(u1a_wire)
+      {:ok, %Header{client_context: ctx2a}, _} = Frame.decode_frame(u2a_wire)
+      {:ok, %Header{client_context: ctx1b}, _} = Frame.decode_frame(u1b_wire)
+
+      # Deliver ref2 error, then ref1's second and first update errors.
+      {:ok, e2} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}},
+          ctx2a
+        )
+
+      {:ok, e1b} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: -65_539}},
+          ctx1b
+        )
+
+      {:ok, e1a} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: -65_543}},
+          ctx1a
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, e2 <> e1b <> e1a)
+
+      assert_receive {:forwarded, :owner2,
+                      {:zeroconf, ^ref2,
+                       {:error, %Error{reason: :daemon_error, detail: :bad_param}}}},
+                     2_000
+
+      assert_receive {:forwarded, :owner1,
+                      {:zeroconf, ^ref1,
+                       {:error, %Error{reason: :daemon_error, detail: first_o1_detail}}}},
+                     2_000
+
+      assert_receive {:forwarded, :owner1,
+                      {:zeroconf, ^ref1,
+                       {:error, %Error{reason: :daemon_error, detail: second_o1_detail}}}},
+                     2_000
+
+      assert [first_o1_detail, second_o1_detail] == [:no_memory, :bad_flags]
+
+      refute_receive {:forwarded, :owner1, {:zeroconf, ^ref2, _}}, 50
+      refute_receive {:forwarded, :owner2, {:zeroconf, ^ref1, _}}, 50
+
+      # Cancel ref1, then deliver a late error for ref1's update context: never routed.
+      assert :ok = Zeroconf.cancel(zc, ref1)
+      {:ok, _rem1} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, late_e1} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}},
+          ctx1a
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, late_e1 <> e2)
+
+      assert_receive {:forwarded, :owner2,
+                      {:zeroconf, ^ref2,
+                       {:error, %Error{reason: :daemon_error, detail: :bad_param}}}},
+                     2_000
+
+      refute_receive {:forwarded, :owner1, _}, 50
+      refute_receive {:forwarded, :owner2, {:zeroconf, ^ref1, _}}, 50
+
+      # Disconnect delivers :disconnected only to active owner2, never to cancelled owner1.
+      zc_mon = Process.monitor(zc)
+      :ok = FakeTransport.peer_close(transport, 1)
+
+      assert_receive {:forwarded, :owner2,
+                      {:zeroconf, ^ref2, {:error, %Error{reason: :disconnected}}}},
+                     2_000
+
+      assert_receive {:DOWN, ^zc_mon, :process, ^zc, {:disconnected, :closed}}, 2_000
+      refute_receive {:forwarded, :owner1, _}, 50
+    end
+
     test "register_record sets ForceMulticast on non-link-local reverse arpa zones" do
       {zc, transport} = start_zeroconf_bonjour()
       ptr_rdata = <<4, "host", 5, "local", 0>>
@@ -1361,6 +1566,14 @@ defmodule Zeroconf.BonjourTest do
       _other ->
         Process.sleep(10)
         wait_for_restarted(name, old_pid, attempts - 1)
+    end
+  end
+
+  defp forward_zeroconf_loop(parent, tag) do
+    receive do
+      {:zeroconf, _ref, _event} = msg ->
+        send(parent, {:forwarded, tag, msg})
+        forward_zeroconf_loop(parent, tag)
     end
   end
 end
