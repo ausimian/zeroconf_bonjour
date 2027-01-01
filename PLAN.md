@@ -71,23 +71,23 @@ directly over `/var/run/mDNSResponder` using Erlang's `:socket`.
 
 ---
 
-## Phase 2 — Test-Only C Wire Verification Harness & Layer 1 Wire Codecs
+## Phase 2 — Test-Only C Wire Verification Harness & Layer 1 Wire Codecs (Complete)
 
-1. Build the test-only C wire verification harness under `test/c_verify/`
-   (compiled strictly in `Mix.env() == :test`, excluded from Hex
-   `package[:files]`, passing on both Linux and macOS) against Apple's
-   open-source `dnssd_ipc.h`.
-2. Implement Layer 1 pure modules:
-   - `Zeroconf.Bonjour.Wire.Header` (28-byte `ipc_msg_hdr`, opaque 8-byte
-     `client_context`).
-   - `Zeroconf.Bonjour.Wire.Frame` (request & reply payloads, RFC 6763 empty
-     TXT `<<0>>`, DNS-escaped `fullname` handling).
-   - `Zeroconf.Bonjour.Wire.Deframer` (initial 4-byte sync ack → 28-byte
-     framed messages, skipping trailing TLVs inside `datalen`).
-   - `Zeroconf.Bonjour.Machine.Mux` (`client_context` & `reg_index`
-     correlation, non-`A`/`AAAA` `addrinfo_reply_op` filtering, EOF fan-out).
-3. ExUnit + C wire-format verification tests + Lynx `pure` laws
-   (`wire_laws_test.exs`, `mux_laws_test.exs`).
+- [x] Build the test-only C wire verification harness under `test/c_verify/`
+      (compiled strictly in `Mix.env() == :test`, excluded from Hex
+      `package[:files]`, passing on both Linux and macOS) against Apple's
+      open-source `dnssd_ipc.h`.
+- [x] Implement Layer 1 pure modules:
+  - `Zeroconf.Bonjour.Wire.Header` (28-byte `ipc_msg_hdr`, opaque 8-byte
+    `client_context`).
+  - `Zeroconf.Bonjour.Wire.Frame` (request & reply payloads, RFC 6763 empty
+    TXT `<<0>>`, DNS-escaped `fullname` handling).
+  - `Zeroconf.Bonjour.Wire.Deframer` (initial 4-byte sync ack → 28-byte
+    framed messages, skipping trailing TLVs inside `datalen`).
+  - `Zeroconf.Bonjour.Machine.Mux` (`client_context` & `reg_index`
+    correlation, non-`A`/`AAAA` `addrinfo_reply_op` filtering, EOF fan-out).
+- [x] ExUnit + C wire-format verification tests + Lynx `pure` laws
+      (`wire_laws_test.exs`, `mux_laws_test.exs`).
 
 ---
 

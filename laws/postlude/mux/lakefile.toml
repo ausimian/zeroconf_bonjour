@@ -1,0 +1,22 @@
+name = "ZeroconfBonjourMux"
+defaultTargets = ["MuxProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Erlang"
+srcDir = "../../../tmp/Zeroconf.Bonjour.MuxLawsTest/laws-Machine.Mux"
+leanOptions = { linter.unusedVariables = false }
+globs = ["Erlang.+"]
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Zeroconf.Bonjour.MuxLawsTest/laws-Machine.Mux"
+leanOptions = { linter.unusedVariables = false }
+globs = ["Elixir.+"]
+
+[[lean_lib]]
+name = "MuxProofs"
+roots = ["MuxProofs"]

@@ -1,0 +1,23 @@
+Vendored Test-Only Reference Files from Apple mDNSResponder
+===========================================================
+
+The following files in this directory are copied verbatim from Apple's
+open-source `mDNSResponder` repository (`mDNSShared/`) solely for the
+test-only C wire-format verification harness (`test/c_verify/`):
+
+- `dns_sd.h`
+- `dnssd_ipc.h`
+- `dnssd_ipc.c`
+
+Upstream repository:
+  https://github.com/apple-oss-distributions/mDNSResponder
+
+License:
+  3-Clause BSD License (Copyright (c) 2003-2025 Apple Inc. All rights reserved.)
+  See the license header inside each vendored file.
+
+`general.h` and `mdns_strict.h` are minimal portable shims written for this
+test harness so `dnssd_ipc.h` and `dnssd_ipc.c` compile offline on both macOS
+and Linux under `-std=c11 -Wall -Wextra -Werror`.
+
+None of `test/` is included in Hex `package[:files]`.

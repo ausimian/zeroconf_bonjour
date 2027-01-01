@@ -1,0 +1,16 @@
+name = "ZeroconfBonjourHeader"
+defaultTargets = ["HeaderProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Zeroconf.Bonjour.WireLawsTest/laws-Header"
+leanOptions = { linter.unusedVariables = false }
+roots = ["Elixir.Zeroconf.Bonjour.Wire.Header", "Elixir.Zeroconf.Bonjour.WireLawsTest"]
+
+[[lean_lib]]
+name = "HeaderProofs"
+roots = ["HeaderProofs"]
