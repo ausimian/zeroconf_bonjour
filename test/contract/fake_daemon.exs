@@ -1,0 +1,721 @@
+defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
+  @moduledoc """
+  Lightweight in-process fake `mDNSResponder` daemon driving
+  `Zeroconf.Bonjour.Test.FakeTransport` for the shared Zeroconf contract suite.
+
+  Decodes real client IPC frames via `Deframer` and `Frame`, encodes real
+  daemon replies (and fault injections) over `FakeTransport`, and tracks active
+  daemon-side operations and registered records for resource leak assertions.
+  """
+
+  use GenServer
+
+  import Bitwise, only: [band: 2, bor: 2]
+
+  alias Zeroconf.Bonjour.Test.FakeTransport
+  alias Zeroconf.Bonjour.Wire.{Deframer, Frame, Header}
+  alias Zeroconf.Codec.{Rdata, Txt}
+  alias Zeroconf.{Instance, Record}
+
+  @err_unknown -65_537
+
+  # ---------------------------------------------------------------------------
+  # Client API
+  # ---------------------------------------------------------------------------
+
+  def start_link(opts \\ []) do
+    GenServer.start_link(__MODULE__, opts)
+  end
+
+  def transport(daemon), do: GenServer.call(daemon, :transport)
+  def active_count(daemon), do: GenServer.call(daemon, :active_count)
+  def put_script(daemon, key, value), do: GenServer.call(daemon, {:put_script, key, value})
+
+  def push_event(daemon, ctx_token, event),
+    do: GenServer.call(daemon, {:push_event, ctx_token, event})
+
+  def push_error(daemon, ctx_token, reason) do
+    GenServer.call(daemon, {:push_error, ctx_token, reason})
+  end
+
+  def disconnect(daemon, reason), do: GenServer.call(daemon, {:disconnect, reason})
+
+  # ---------------------------------------------------------------------------
+  # GenServer callbacks
+  # ---------------------------------------------------------------------------
+
+  @impl GenServer
+  def init(opts) do
+    {:ok, transport} = FakeTransport.start_link(notify: self())
+
+    {:ok,
+     %{
+       transport: transport,
+       auto_establish: Keyword.get(opts, :auto_establish, true),
+       main_conn_id: nil,
+       deframers: %{},
+       active_ops: %{},
+       active_records: %{},
+       record_ctx_to_index: %{},
+       scripts: %{}
+     }}
+  end
+
+  @impl GenServer
+  def handle_call(:transport, _from, state) do
+    {:reply, state.transport, state}
+  end
+
+  def handle_call(:active_count, _from, state) do
+    {:reply, map_size(state.active_ops) + map_size(state.active_records), state}
+  end
+
+  def handle_call({:put_script, key, value}, _from, state) do
+    {:reply, :ok, %{state | scripts: Map.put(state.scripts, key, value)}}
+  end
+
+  def handle_call({:push_event, client_context, event}, _from, state) do
+    conn_id = state.main_conn_id
+
+    if is_integer(conn_id) do
+      {:ok, wire} = encode_discovery_reply(client_context, event)
+      _ = FakeTransport.peer_send(state.transport, conn_id, wire)
+    end
+
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:push_error, client_context, reason}, _from, state) do
+    conn_id = state.main_conn_id
+
+    if is_integer(conn_id) do
+      err_code = if reason == :collision, do: Frame.err_name_conflict(), else: @err_unknown
+
+      {:ok, wire} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: err_code}},
+          client_context
+        )
+
+      _ = FakeTransport.peer_send(state.transport, conn_id, wire)
+    end
+
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:disconnect, reason}, _from, state) do
+    if is_integer(state.main_conn_id) do
+      if reason == :closed do
+        FakeTransport.peer_close(state.transport, state.main_conn_id)
+      else
+        FakeTransport.peer_error(state.transport, state.main_conn_id, reason)
+      end
+    end
+
+    next = %{
+      state
+      | active_ops: %{},
+        active_records: %{},
+        record_ctx_to_index: %{}
+    }
+
+    {:reply, :ok, next}
+  end
+
+  @impl GenServer
+  def handle_info({:fake_transport_connected, conn_id}, state) do
+    deframers = Map.put(state.deframers, conn_id, Deframer.new(expect_sync_ack: false))
+    {:noreply, %{state | deframers: deframers}}
+  end
+
+  def handle_info({:fake_transport_closed, conn_id}, state) do
+    next =
+      state
+      |> drop_conn_ops(conn_id)
+      |> Map.update!(:deframers, &Map.delete(&1, conn_id))
+
+    {:noreply, next}
+  end
+
+  def handle_info({:fake_transport_sent, conn_id, chunk}, state) do
+    deframer = Map.get(state.deframers, conn_id, Deframer.new(expect_sync_ack: false))
+
+    case Deframer.feed(deframer, chunk) do
+      {:ok, events, next_deframer} ->
+        base = %{state | deframers: Map.put(state.deframers, conn_id, next_deframer)}
+        next_state = Enum.reduce(events, base, &handle_raw_event(conn_id, &1, &2))
+        {:noreply, next_state}
+
+      {:error, _prefix, _reason} ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info(_msg, state), do: {:noreply, state}
+
+  @impl GenServer
+  def terminate(_reason, %{transport: transport}) do
+    if Process.alive?(transport), do: GenServer.stop(transport, :normal, 2_000)
+    :ok
+  catch
+    :exit, _ -> :ok
+  end
+
+  # ---------------------------------------------------------------------------
+  # Frame handling
+  # ---------------------------------------------------------------------------
+
+  defp handle_raw_event(conn_id, {:frame, %Header{} = hdr, payload}, state) do
+    case Frame.decode_request(hdr, payload) do
+      {:ok, req} -> dispatch_request(conn_id, hdr, req, state)
+      {:error, _reason} -> state
+    end
+  end
+
+  defp handle_raw_event(_conn_id, _other, state), do: state
+
+  defp dispatch_request(conn_id, _hdr, :connection, state) do
+    :ok = FakeTransport.peer_send(state.transport, conn_id, <<0, 0, 0, 0>>)
+    %{state | main_conn_id: conn_id}
+  end
+
+  defp dispatch_request(conn_id, _hdr, {:reconfirm_record, _params}, state) do
+    :ok = FakeTransport.peer_send(state.transport, conn_id, <<0, 0, 0, 0>>)
+    state
+  end
+
+  defp dispatch_request(conn_id, %Header{client_context: ctx}, {:reg_service, req}, state) do
+    state = put_op(state, ctx, conn_id, :reg_service)
+
+    if state.auto_establish do
+      reply_reg_service(conn_id, ctx, req, state)
+    else
+      state
+    end
+  end
+
+  defp dispatch_request(
+         conn_id,
+         %Header{client_context: ctx, reg_index: reg_index},
+         {:reg_record, req},
+         state
+       ) do
+    state = put_record(state, reg_index, ctx, conn_id)
+
+    if state.auto_establish do
+      reply_reg_record(conn_id, ctx, reg_index, req, state)
+    else
+      state
+    end
+  end
+
+  defp dispatch_request(_conn_id, _hdr, {:update_record, _req}, state), do: state
+
+  defp dispatch_request(_conn_id, %Header{reg_index: reg_index}, {:remove_record, _req}, state) do
+    delete_record(state, reg_index)
+  end
+
+  defp dispatch_request(_conn_id, %Header{client_context: ctx}, :cancel, state) do
+    state
+    |> delete_op(ctx)
+    |> delete_record_by_ctx(ctx)
+  end
+
+  defp dispatch_request(conn_id, %Header{client_context: ctx}, {:browse, _req}, state) do
+    put_op(state, ctx, conn_id, :browse)
+  end
+
+  defp dispatch_request(conn_id, %Header{client_context: ctx}, {:enumeration, _req}, state) do
+    put_op(state, ctx, conn_id, :enumeration)
+  end
+
+  defp dispatch_request(conn_id, %Header{client_context: ctx}, {:resolve, req}, state) do
+    state = put_op(state, ctx, conn_id, :resolve)
+    key = {:resolve_service, req.name, trim_dot(req.regtype)}
+    {script, next_state} = pop_script(state, key)
+    send_resolve_response(state.transport, conn_id, ctx, req, script)
+    next_state
+  end
+
+  defp dispatch_request(conn_id, %Header{client_context: ctx}, {:addrinfo, req}, state) do
+    state = put_op(state, ctx, conn_id, :addrinfo)
+    host = trim_dot(req.hostname)
+    {script, next_state} = pop_script(state, {:resolve_host, host})
+    send_addrinfo_events(state.transport, conn_id, ctx, host, script)
+    next_state
+  end
+
+  defp dispatch_request(conn_id, %Header{client_context: ctx}, {:query, req}, state) do
+    state = put_op(state, ctx, conn_id, :query)
+    handle_query(conn_id, ctx, req, state)
+  end
+
+  defp dispatch_request(_conn_id, _hdr, _other, state), do: state
+
+  # ---------------------------------------------------------------------------
+  # Request reply helpers
+  # ---------------------------------------------------------------------------
+
+  defp reply_reg_service(conn_id, ctx, req, state) do
+    {collision, next_state} = pop_script(state, {:service_collision, req.name})
+    no_auto_rename? = band(req.flags, Frame.flag_no_auto_rename()) != 0
+    base_type = req.regtype |> String.split(",", parts: 2) |> hd() |> ensure_dot()
+    domain = ensure_dot(req.domain)
+
+    case {collision, no_auto_rename?} do
+      {{:ok, true}, true} ->
+        send_async_error(state.transport, conn_id, ctx, Frame.err_name_conflict())
+        next_state
+
+      {{:ok, true}, false} ->
+        send_reg_service_ok(state.transport, conn_id, ctx, "#{req.name} (2)", base_type, domain)
+        next_state
+
+      _other ->
+        send_reg_service_ok(state.transport, conn_id, ctx, req.name, base_type, domain)
+        next_state
+    end
+  end
+
+  defp send_reg_service_ok(transport, conn_id, ctx, name, regtype, domain) do
+    {:ok, wire} =
+      Frame.encode_reply(
+        {:reg_service_reply,
+         %{
+           flags: Frame.flag_add(),
+           interface_index: 0,
+           error: 0,
+           name: name,
+           regtype: regtype,
+           domain: domain
+         }},
+        ctx
+      )
+
+    :ok = FakeTransport.peer_send(transport, conn_id, wire)
+  end
+
+  defp reply_reg_record(conn_id, ctx, reg_index, req, state) do
+    name = trim_dot(req.fullname)
+    {collision, next_state} = pop_script(state, {:record_collision, name})
+    unique? = band(req.flags, Frame.flag_unique()) != 0
+
+    case {collision, unique?} do
+      {{:ok, true}, true} ->
+        send_async_error(state.transport, conn_id, ctx, Frame.err_name_conflict())
+        delete_record(next_state, reg_index)
+
+      _other ->
+        {:ok, wire} =
+          Frame.encode_reply(
+            {:reg_record_reply, %{flags: 0, interface_index: req.interface_index, error: 0}},
+            ctx
+          )
+
+        :ok = FakeTransport.peer_send(state.transport, conn_id, wire)
+        next_state
+    end
+  end
+
+  defp send_resolve_response(transport, conn_id, ctx, req, {:ok, {:ok, spec}}) do
+    {:ok, txt_wire} = Txt.encode(spec.txt)
+    ifi = Map.get(spec, :interface_index, req.interface_index)
+
+    {:ok, wire} =
+      Frame.encode_reply(
+        {:resolve_reply,
+         %{
+           flags: 0,
+           interface_index: ifi,
+           error: 0,
+           fullname: "#{req.name}.#{trim_dot(req.regtype)}.#{trim_dot(req.domain)}.",
+           target: ensure_dot(spec.host),
+           port: spec.port,
+           txt_record: txt_wire
+         }},
+        ctx
+      )
+
+    :ok = FakeTransport.peer_send(transport, conn_id, wire)
+  end
+
+  defp send_resolve_response(transport, conn_id, ctx, _req, {:ok, {:error, _reason}}) do
+    send_async_error(transport, conn_id, ctx, @err_unknown)
+  end
+
+  defp send_resolve_response(_transport, _conn_id, _ctx, _req, _other), do: :ok
+
+  defp send_addrinfo_events(transport, conn_id, ctx, host, {:ok, events}) when is_list(events) do
+    wire =
+      Enum.map_join(events, "", fn
+        {:address_added, ip, ifi} ->
+          {:ok, rr_atom, rdata} = Rdata.encode_ip(ip)
+          rr_type = if rr_atom == :a, do: Frame.type_a(), else: Frame.type_aaaa()
+
+          {:ok, frame} =
+            Frame.encode_reply(
+              {:addrinfo_reply,
+               %{
+                 flags: bor(Frame.flag_add(), Frame.flag_more_coming()),
+                 interface_index: ifi,
+                 error: 0,
+                 hostname: ensure_dot(host),
+                 rr_type: rr_type,
+                 rr_class: Frame.class_in(),
+                 rdata: rdata,
+                 ttl: 120
+               }},
+              ctx
+            )
+
+          frame
+
+        {:error, _reason} ->
+          {:ok, frame} =
+            Frame.encode_reply(
+              {:async_error, %{flags: 0, interface_index: 0, error: @err_unknown}},
+              ctx
+            )
+
+          frame
+      end)
+
+    if wire != "", do: :ok = FakeTransport.peer_send(transport, conn_id, wire)
+  end
+
+  defp send_addrinfo_events(_transport, _conn_id, _ctx, _host, _other), do: :ok
+
+  defp handle_query(conn_id, ctx, %{rr_type: 12, name: name} = req, state) do
+    case parse_arpa_ip(name) do
+      {:ok, ip} ->
+        {script, next_state} = pop_script(state, {:resolve_address, ip})
+        send_ptr_response(state.transport, conn_id, ctx, name, req.interface_index, script)
+        next_state
+
+      :error ->
+        handle_regular_query(conn_id, ctx, req, state)
+    end
+  end
+
+  defp handle_query(conn_id, ctx, req, state) do
+    handle_regular_query(conn_id, ctx, req, state)
+  end
+
+  defp handle_regular_query(conn_id, ctx, req, state) do
+    clean_name = trim_dot(req.name)
+    {script, next_state} = pop_script(state, {:query_record, clean_name, req.rr_type})
+
+    case script do
+      {:ok, events} when is_list(events) ->
+        send_query_events(state.transport, conn_id, ctx, events)
+
+      _other ->
+        :ok
+    end
+
+    next_state
+  end
+
+  defp send_ptr_response(transport, conn_id, ctx, arpa_name, ifi, {:ok, {:ok, hostname}}) do
+    rdata = encode_wire_name(hostname)
+
+    {:ok, wire} =
+      Frame.encode_reply(
+        {:query_reply,
+         %{
+           flags: Frame.flag_add(),
+           interface_index: ifi,
+           error: 0,
+           name: ensure_dot(arpa_name),
+           rr_type: Frame.type_ptr(),
+           rr_class: Frame.class_in(),
+           rdata: rdata,
+           ttl: 120
+         }},
+        ctx
+      )
+
+    :ok = FakeTransport.peer_send(transport, conn_id, wire)
+  end
+
+  defp send_ptr_response(transport, conn_id, ctx, _arpa_name, _ifi, {:ok, {:error, _reason}}) do
+    send_async_error(transport, conn_id, ctx, @err_unknown)
+  end
+
+  defp send_ptr_response(_transport, _conn_id, _ctx, _arpa_name, _ifi, _other), do: :ok
+
+  defp send_query_events(transport, conn_id, ctx, events) do
+    wire =
+      Enum.map_join(events, "", fn event ->
+        {:ok, frame} = encode_discovery_reply(ctx, event)
+        frame
+      end)
+
+    if wire != "", do: :ok = FakeTransport.peer_send(transport, conn_id, wire)
+  end
+
+  defp send_async_error(transport, conn_id, ctx, code) do
+    {:ok, wire} =
+      Frame.encode_reply({:async_error, %{flags: 0, interface_index: 0, error: code}}, ctx)
+
+    :ok = FakeTransport.peer_send(transport, conn_id, wire)
+  end
+
+  # ---------------------------------------------------------------------------
+  # Discovery reply encoding
+  # ---------------------------------------------------------------------------
+
+  defp encode_discovery_reply(ctx, {:service_added, %Instance{} = inst}) do
+    Frame.encode_reply(
+      {:browse_reply,
+       %{
+         flags: bor(Frame.flag_add(), Frame.flag_more_coming()),
+         interface_index: inst.interface_index,
+         error: 0,
+         name: inst.name,
+         regtype: ensure_dot(inst.type),
+         domain: ensure_dot(inst.domain)
+       }},
+      ctx
+    )
+  end
+
+  defp encode_discovery_reply(ctx, {:service_removed, %Instance{} = inst}) do
+    Frame.encode_reply(
+      {:browse_reply,
+       %{
+         flags: Frame.flag_more_coming(),
+         interface_index: inst.interface_index,
+         error: 0,
+         name: inst.name,
+         regtype: ensure_dot(inst.type),
+         domain: ensure_dot(inst.domain)
+       }},
+      ctx
+    )
+  end
+
+  defp encode_discovery_reply(ctx, {:service_type_added, type, domain, ifi}) do
+    encode_service_type_reply(
+      ctx,
+      bor(Frame.flag_add(), Frame.flag_more_coming()),
+      type,
+      domain,
+      ifi
+    )
+  end
+
+  defp encode_discovery_reply(ctx, {:service_type_removed, type, domain, ifi}) do
+    encode_service_type_reply(ctx, Frame.flag_more_coming(), type, domain, ifi)
+  end
+
+  defp encode_discovery_reply(ctx, {:domain_added, domain, ifi}) do
+    Frame.encode_reply(
+      {:enumeration_reply,
+       %{
+         flags: bor(Frame.flag_add(), Frame.flag_more_coming()),
+         interface_index: ifi,
+         error: 0,
+         domain: ensure_dot(domain)
+       }},
+      ctx
+    )
+  end
+
+  defp encode_discovery_reply(ctx, {:domain_removed, domain, ifi}) do
+    Frame.encode_reply(
+      {:enumeration_reply,
+       %{
+         flags: Frame.flag_more_coming(),
+         interface_index: ifi,
+         error: 0,
+         domain: ensure_dot(domain)
+       }},
+      ctx
+    )
+  end
+
+  defp encode_discovery_reply(ctx, {:record_added, %Record{} = rec}) do
+    encode_record_reply(ctx, bor(Frame.flag_add(), Frame.flag_more_coming()), rec)
+  end
+
+  defp encode_discovery_reply(ctx, {:record_removed, %Record{} = rec}) do
+    encode_record_reply(ctx, Frame.flag_more_coming(), rec)
+  end
+
+  defp encode_service_type_reply(ctx, flags, type, domain, ifi) do
+    [svc_name, proto] = String.split(trim_dot(type), ".", parts: 2)
+
+    Frame.encode_reply(
+      {:browse_reply,
+       %{
+         flags: flags,
+         interface_index: ifi,
+         error: 0,
+         name: svc_name,
+         regtype: "#{proto}.",
+         domain: ensure_dot(domain)
+       }},
+      ctx
+    )
+  end
+
+  defp encode_record_reply(ctx, flags, %Record{} = rec) do
+    Frame.encode_reply(
+      {:query_reply,
+       %{
+         flags: flags,
+         interface_index: rec.interface_index,
+         error: 0,
+         name: ensure_dot(rec.name),
+         rr_type: rr_type_to_int(rec.type),
+         rr_class: rr_class_to_int(rec.class),
+         rdata: rec.rdata,
+         ttl: rec.ttl
+       }},
+      ctx
+    )
+  end
+
+  # ---------------------------------------------------------------------------
+  # State tracking & DNS helpers
+  # ---------------------------------------------------------------------------
+
+  defp put_op(state, ctx, conn_id, kind) do
+    %{state | active_ops: Map.put(state.active_ops, ctx, %{conn_id: conn_id, kind: kind})}
+  end
+
+  defp delete_op(state, ctx) do
+    %{state | active_ops: Map.delete(state.active_ops, ctx)}
+  end
+
+  defp put_record(state, reg_index, ctx, conn_id) do
+    %{
+      state
+      | active_records: Map.put(state.active_records, reg_index, %{conn_id: conn_id, ctx: ctx}),
+        record_ctx_to_index: Map.put(state.record_ctx_to_index, ctx, reg_index)
+    }
+  end
+
+  defp delete_record(state, reg_index) do
+    case Map.pop(state.active_records, reg_index) do
+      {nil, _} ->
+        state
+
+      {%{ctx: ctx}, next_records} ->
+        %{
+          state
+          | active_records: next_records,
+            record_ctx_to_index: Map.delete(state.record_ctx_to_index, ctx)
+        }
+    end
+  end
+
+  defp delete_record_by_ctx(state, ctx) do
+    case Map.pop(state.record_ctx_to_index, ctx) do
+      {nil, _} ->
+        state
+
+      {reg_index, next_map} ->
+        %{
+          state
+          | active_records: Map.delete(state.active_records, reg_index),
+            record_ctx_to_index: next_map
+        }
+    end
+  end
+
+  defp drop_conn_ops(state, conn_id) do
+    next_ops =
+      state.active_ops
+      |> Enum.reject(fn {_ctx, entry} -> entry.conn_id == conn_id end)
+      |> Map.new()
+
+    next_records =
+      state.active_records
+      |> Enum.reject(fn {_idx, entry} -> entry.conn_id == conn_id end)
+      |> Map.new()
+
+    next_ctx_map =
+      next_records
+      |> Map.new(fn {idx, %{ctx: ctx}} -> {ctx, idx} end)
+
+    %{
+      state
+      | active_ops: next_ops,
+        active_records: next_records,
+        record_ctx_to_index: next_ctx_map
+    }
+  end
+
+  defp pop_script(state, key) do
+    case Map.pop(state.scripts, key) do
+      {nil, next_scripts} -> {:default, %{state | scripts: next_scripts}}
+      {value, next_scripts} -> {{:ok, value}, %{state | scripts: next_scripts}}
+    end
+  end
+
+  defp parse_arpa_ip(name) do
+    lower = name |> trim_dot() |> String.downcase()
+
+    cond do
+      String.ends_with?(lower, ".in-addr.arpa") ->
+        parse_ipv4_arpa(String.trim_trailing(lower, ".in-addr.arpa"))
+
+      String.ends_with?(lower, ".ip6.arpa") ->
+        parse_ipv6_arpa(String.trim_trailing(lower, ".ip6.arpa"))
+
+      true ->
+        :error
+    end
+  end
+
+  defp parse_ipv4_arpa(prefix) do
+    case prefix |> String.split(".") |> Enum.reverse() |> Enum.map(&Integer.parse/1) do
+      [{a, ""}, {b, ""}, {c, ""}, {d, ""}] -> {:ok, {a, b, c, d}}
+      _other -> :error
+    end
+  end
+
+  defp parse_ipv6_arpa(prefix) do
+    nibbles = prefix |> String.split(".") |> Enum.reverse()
+
+    if length(nibbles) == 32 do
+      words =
+        nibbles
+        |> Enum.chunk_every(4)
+        |> Enum.map(fn chunk ->
+          chunk |> Enum.join() |> String.to_integer(16)
+        end)
+
+      {:ok, List.to_tuple(words)}
+    else
+      :error
+    end
+  end
+
+  defp encode_wire_name(hostname) do
+    hostname
+    |> trim_dot()
+    |> String.split(".")
+    |> Enum.map_join("", fn label -> <<byte_size(label), label::binary>> end)
+    |> Kernel.<>(<<0>>)
+  end
+
+  defp trim_dot(str), do: String.trim_trailing(str, ".")
+
+  defp ensure_dot(str) do
+    if String.ends_with?(str, "."), do: str, else: str <> "."
+  end
+
+  defp rr_type_to_int(:a), do: 1
+  defp rr_type_to_int(:cname), do: 5
+  defp rr_type_to_int(:ptr), do: 12
+  defp rr_type_to_int(:txt), do: 16
+  defp rr_type_to_int(:aaaa), do: 28
+  defp rr_type_to_int(:srv), do: 33
+  defp rr_type_to_int(n) when is_integer(n), do: n
+
+  defp rr_class_to_int(:in), do: 1
+  defp rr_class_to_int(n) when is_integer(n), do: n
+end

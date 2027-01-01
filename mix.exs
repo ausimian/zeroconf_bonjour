@@ -10,6 +10,7 @@ defmodule ZeroconfBonjour.MixProject do
       version: @version,
       elixir: "~> 1.18",
       elixirc_paths: elixirc_paths(Mix.env()),
+      test_ignore_filters: [~r/^test\/contract\//],
       compilers: extra_compilers(Mix.env()) ++ Mix.compilers(),
       boundary: [default: [check: [aliases: true]]],
       consolidate_protocols: Mix.env() != :test,
