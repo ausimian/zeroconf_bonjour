@@ -418,8 +418,9 @@ defmodule Zeroconf.Bonjour.ServerTest do
 
       :ok = FakeTransport.peer_send(transport, 1, err2 <> err1)
 
-      assert_receive {:bonjour, ^rec_ref, {:error, :no_memory}}
-      assert_receive {:bonjour, ^rec_ref, {:error, :bad_param}}
+      assert_receive {:bonjour, ^rec_ref, {:error, first}}
+      assert_receive {:bonjour, ^rec_ref, {:error, second}}
+      assert [first, second] == [:no_memory, :bad_param]
 
       # Record stays active and accepts further updates cleanly.
       assert :ok =
@@ -503,8 +504,9 @@ defmodule Zeroconf.Bonjour.ServerTest do
       :ok = FakeTransport.peer_send(transport, 1, e2 <> e1b <> e1a)
 
       assert_receive {:forwarded, :owner2, {:bonjour, ^ref2, {:error, :bad_param}}}
-      assert_receive {:forwarded, :owner1, {:bonjour, ^ref1, {:error, :no_memory}}}
-      assert_receive {:forwarded, :owner1, {:bonjour, ^ref1, {:error, :bad_flags}}}
+      assert_receive {:forwarded, :owner1, {:bonjour, ^ref1, {:error, first_o1}}}
+      assert_receive {:forwarded, :owner1, {:bonjour, ^ref1, {:error, second_o1}}}
+      assert [first_o1, second_o1] == [:no_memory, :bad_flags]
       refute_receive {:forwarded, :owner1, {:bonjour, ^ref2, _}}, 50
       refute_receive {:forwarded, :owner2, {:bonjour, ^ref1, _}}, 50
 
@@ -597,6 +599,127 @@ defmodule Zeroconf.Bonjour.ServerTest do
 
       :ok = FakeTransport.peer_send(transport, 1, err_frame)
       assert_receive {:bonjour, ^child_ref, {:error, :bad_param}}
+
+      assert :ok = Server.cancel(server, svc_ref)
+    end
+
+    test "add_record enforces parent service owner and preserves child update errors without cross-owner leakage" do
+      {server, transport} = start_connected_server()
+      parent = self()
+
+      owner_a = spawn_link(fn -> forward_bonjour_loop(parent, :owner_a) end)
+      owner_b = spawn_link(fn -> forward_bonjour_loop(parent, :owner_b) end)
+
+      svc_req =
+        {:reg_service,
+         %{
+           flags: Frame.flag_no_auto_rename(),
+           interface_index: 0,
+           name: "OwnedApp",
+           regtype: "_http._tcp",
+           domain: "local",
+           host: "",
+           port: 4000,
+           txt_record: <<>>
+         }}
+
+      {:ok, svc_ref} = Server.open(server, svc_req, owner: owner_a)
+      {:ok, svc_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 5, client_context: svc_ctx}, _} = Frame.decode_frame(svc_wire)
+
+      {:ok, svc_reply} =
+        Frame.encode_reply(
+          {:reg_service_reply,
+           %{
+             flags: 2,
+             interface_index: 0,
+             error: 0,
+             name: "OwnedApp",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          svc_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, svc_reply)
+      assert_receive {:forwarded, :owner_a, {:bonjour, ^svc_ref, {:reg_service_reply, _}}}
+
+      child_params = %{flags: 0, rr_type: 16, rdata: <<1, "x">>, ttl: 60}
+
+      # Rejects mismatched explicit :owner and mismatched implicit caller without emitting a frame.
+      assert {:error, :owner_mismatch} =
+               Server.add_record(server, svc_ref, child_params, owner: owner_b)
+
+      assert {:error, :owner_mismatch} = Server.add_record(server, svc_ref, child_params)
+
+      # Non-service ref still returns :bad_reference rather than :owner_mismatch.
+      assert {:error, :bad_reference} =
+               Server.add_record(server, make_ref(), child_params, owner: owner_b)
+
+      # Explicit matching :owner succeeds and shares owner_a.
+      assert {:ok, child_ref} = Server.add_record(server, svc_ref, child_params, owner: owner_a)
+      {:ok, add_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 10, client_context: ^svc_ctx, reg_index: child_idx},
+              {:add_record, _}} = Frame.decode_frame(add_wire)
+
+      # Two consecutive child updates preserve both errors in arrival order on child_ref (owned by owner_a).
+      assert :ok =
+               Server.update_record(server, child_ref, %{flags: 0, rdata: <<1, "y">>, ttl: 60})
+
+      assert :ok =
+               Server.update_record(server, child_ref, %{flags: 0, rdata: <<1, "z">>, ttl: 90})
+
+      {:ok, u1_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, u2_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 11, client_context: ^svc_ctx, reg_index: ^child_idx}, _} =
+               Frame.decode_frame(u1_wire)
+
+      assert {:ok, %Header{op: 11, client_context: ^svc_ctx, reg_index: ^child_idx}, _} =
+               Frame.decode_frame(u2_wire)
+
+      {:ok, e_mem} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: -65_539}},
+          svc_ctx
+        )
+
+      {:ok, e_param} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}},
+          svc_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, e_mem <> e_param)
+
+      assert_receive {:forwarded, :owner_a, {:bonjour, ^child_ref, {:error, first_err}}}
+      assert_receive {:forwarded, :owner_a, {:bonjour, ^child_ref, {:error, second_err}}}
+      assert [first_err, second_err] == [:no_memory, :bad_param]
+
+      # Interleaved service TXT update + child update + child cancel never leak to owner_b.
+      assert :ok =
+               Server.update_record(server, child_ref, %{flags: 0, rdata: <<1, "w">>, ttl: 60})
+
+      assert :ok = Server.update_service_txt(server, svc_ref, <<3, "k=v">>, 0)
+      {:ok, _u3_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, _txt_wire} = FakeTransport.peer_recv(transport, 1)
+
+      :ok = FakeTransport.peer_send(transport, 1, e_param <> e_mem)
+
+      assert_receive {:forwarded, :owner_a, {:bonjour, ^svc_ref, {:error, txt_first}}}
+      assert_receive {:forwarded, :owner_a, {:bonjour, ^svc_ref, {:error, txt_second}}}
+      assert [txt_first, txt_second] == [:bad_param, :no_memory]
+
+      # Cancelling child drops the first late error on child_ref and routes any further service-context
+      # error only to owner_a (parent service), never to owner_b.
+      assert :ok = Server.cancel(server, child_ref)
+      {:ok, _rem_wire} = FakeTransport.peer_recv(transport, 1)
+      :ok = FakeTransport.peer_send(transport, 1, e_param <> e_mem)
+
+      assert_receive {:forwarded, :owner_a, {:bonjour, ^svc_ref, {:error, :no_memory}}}
+      refute_receive {:forwarded, :owner_a, {:bonjour, ^child_ref, _}}, 50
+      refute_receive {:forwarded, :owner_b, _}, 50
 
       assert :ok = Server.cancel(server, svc_ref)
     end

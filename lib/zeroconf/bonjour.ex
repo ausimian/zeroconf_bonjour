@@ -36,15 +36,19 @@ defmodule Zeroconf.Bonjour do
   Because `mDNSResponder` sends no reply when an `IPC_FLAGS_NOERRSD` update
   succeeds, any daemon rejection arrives asynchronously as
   `{:zeroconf, ref, {:error, %Zeroconf.Error{}}}` to the handle's `:owner`
-  process while keeping the underlying registration active. For standalone
-  records (`register_record/3`, `register_alias/4`),
+  process while keeping the underlying registration active. All records
+  published through `Zeroconf.Bonjour` (`register_record/3`,
+  `register_alias/4`) are standalone `reg_record` handles, for which
   `Zeroconf.Bonjour.Machine.Mux` assigns a single stable per-record update
   `client_context` on the first update and reuses it across subsequent updates
   until cancellation, fatal registration error, or disconnect. This bounds
   bookkeeping for successful updates to O(1) per active updated record (at most
   one routing entry per record) while ensuring delayed or out-of-order
   asynchronous errors from back-to-back updates remain observable and are never
-  routed to another owner.
+  routed to another owner. (For low-level service-attached auxiliary records
+  created directly via `Zeroconf.Bonjour.Server.add_record/5`, see
+  `Zeroconf.Bonjour.Server.add_record/5` and
+  `Zeroconf.Bonjour.Server.update_record/4`.)
   """
 
   @behaviour Zeroconf.Backend

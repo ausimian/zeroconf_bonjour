@@ -338,12 +338,14 @@ defmodule Zeroconf.BonjourTest do
       :ok = FakeTransport.peer_send(transport, 1, err2 <> err1)
 
       assert_receive {:zeroconf, ^ref,
-                      {:error, %Error{reason: :daemon_error, detail: :no_memory}}},
+                      {:error, %Error{reason: :daemon_error, detail: first_detail}}},
                      2_000
 
       assert_receive {:zeroconf, ^ref,
-                      {:error, %Error{reason: :daemon_error, detail: :bad_param}}},
+                      {:error, %Error{reason: :daemon_error, detail: second_detail}}},
                      2_000
+
+      assert [first_detail, second_detail] == [:no_memory, :bad_param]
 
       assert :ok = Zeroconf.cancel(zc, ref)
     end
@@ -445,13 +447,15 @@ defmodule Zeroconf.BonjourTest do
 
       assert_receive {:forwarded, :owner1,
                       {:zeroconf, ^ref1,
-                       {:error, %Error{reason: :daemon_error, detail: :no_memory}}}},
+                       {:error, %Error{reason: :daemon_error, detail: first_o1_detail}}}},
                      2_000
 
       assert_receive {:forwarded, :owner1,
                       {:zeroconf, ^ref1,
-                       {:error, %Error{reason: :daemon_error, detail: :bad_flags}}}},
+                       {:error, %Error{reason: :daemon_error, detail: second_o1_detail}}}},
                      2_000
+
+      assert [first_o1_detail, second_o1_detail] == [:no_memory, :bad_flags]
 
       refute_receive {:forwarded, :owner1, {:zeroconf, ^ref2, _}}, 50
       refute_receive {:forwarded, :owner2, {:zeroconf, ^ref1, _}}, 50

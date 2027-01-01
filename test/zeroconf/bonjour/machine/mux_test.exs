@@ -813,6 +813,135 @@ defmodule Zeroconf.Bonjour.Machine.MuxTest do
       assert Map.has_key?(m5.refs, :reusable_ref)
       assert map_size(m5.operations) == 1
     end
+
+    test "service-attached add_record updates preserve consecutive errors with bounded count and handle interleaved TXT & cancel" do
+      m0 = connected_mux()
+
+      svc =
+        {:reg_service,
+         %{
+           flags: 0,
+           interface_index: 0,
+           name: "App",
+           regtype: "_http._tcp",
+           domain: "local",
+           host: "",
+           port: 4000,
+           txt_record: <<>>
+         }}
+
+      {m1, [{:send, svc_frame}]} = Mux.step(m0, {:open, :svc1, svc})
+      {:ok, svc_hdr, _} = Frame.decode_frame(svc_frame)
+
+      {m2, [{:deliver, :svc1, {:reg_service_reply, %{error: 0}}}]} =
+        Mux.step(
+          m1,
+          {:reply, %Header{op: 65, client_context: svc_hdr.client_context},
+           {:reg_service_reply,
+            %{
+              flags: 2,
+              interface_index: 0,
+              error: 0,
+              name: "App",
+              regtype: "_http._tcp.",
+              domain: "local."
+            }}}
+        )
+
+      {m3, [{:send, _add_frame}]} =
+        Mux.step(
+          m2,
+          {:add_record, :svc1, :child1, %{flags: 0, rr_type: 16, rdata: <<1, "a">>, ttl: 60}}
+        )
+
+      # Two consecutive updates on :child1 preserve both async errors on :child1 in arrival order.
+      {m4, [{:send, _u1}]} =
+        Mux.step(m3, {:update_record, :child1, %{flags: 0, rdata: <<1, "b">>, ttl: 60}})
+
+      {m5, [{:send, _u2}]} =
+        Mux.step(m4, {:update_record, :child1, %{flags: 0, rdata: <<1, "c">>, ttl: 90}})
+
+      assert m5.operations[svc_hdr.client_context].last_mutation == {:update_record, :child1, 2}
+
+      {m6, e1_actions} =
+        Mux.step(
+          m5,
+          {:reply, %Header{op: 73, client_context: svc_hdr.client_context, reg_index: 0},
+           {:async_error, %{flags: 0, interface_index: 0, error: -65_539}}}
+        )
+
+      assert e1_actions == [{:deliver, :child1, {:error, :no_memory}}]
+      assert m6.operations[svc_hdr.client_context].last_mutation == {:update_record, :child1, 1}
+
+      {m7, e2_actions} =
+        Mux.step(
+          m6,
+          {:reply, %Header{op: 73, client_context: svc_hdr.client_context, reg_index: 0},
+           {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}}}
+        )
+
+      assert e2_actions == [{:deliver, :child1, {:error, :bad_param}}]
+      assert m7.operations[svc_hdr.client_context].last_mutation == nil
+
+      # Consecutive silent child updates cap the attribution counter at 64.
+      m_capped =
+        Enum.reduce(1..80, m7, fn i, acc ->
+          {next, [{:send, _}]} =
+            Mux.step(acc, {:update_record, :child1, %{flags: 0, rdata: <<1, i>>, ttl: 60}})
+
+          next
+        end)
+
+      assert m_capped.operations[svc_hdr.client_context].last_mutation ==
+               {:update_record, :child1, 64}
+
+      # Interleaved service TXT update overwrites child mutation; errors route to :svc1 without killing it.
+      {m8, [{:send, _txt_frame}]} =
+        Mux.step(m_capped, {:update_service_txt, :svc1, <<1, "t">>, 0})
+
+      {m9, txt_e1} =
+        Mux.step(
+          m8,
+          {:reply, %Header{op: 73, client_context: svc_hdr.client_context, reg_index: 0},
+           {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}}}
+        )
+
+      {m10, txt_e2} =
+        Mux.step(
+          m9,
+          {:reply, %Header{op: 73, client_context: svc_hdr.client_context, reg_index: 0},
+           {:async_error, %{flags: 0, interface_index: 0, error: -65_539}}}
+        )
+
+      assert txt_e1 == [{:deliver, :svc1, {:error, :bad_param}}]
+      assert txt_e2 == [{:deliver, :svc1, {:error, :no_memory}}]
+
+      # Child cancel sets {:remove_record, :child1}; first late error targets :child1, further fallback to :svc1.
+      {m11, [{:send, _u3}]} =
+        Mux.step(m10, {:update_record, :child1, %{flags: 0, rdata: <<1, "z">>, ttl: 60}})
+
+      {m12, [{:send, _rem}]} = Mux.step(m11, {:cancel, :child1})
+      refute Map.has_key?(m12.refs, :child1)
+
+      {m13, late_e1} =
+        Mux.step(
+          m12,
+          {:reply, %Header{op: 73, client_context: svc_hdr.client_context, reg_index: 0},
+           {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}}}
+        )
+
+      assert late_e1 == [{:deliver, :child1, {:error, :bad_param}}]
+
+      {m14, late_e2} =
+        Mux.step(
+          m13,
+          {:reply, %Header{op: 73, client_context: svc_hdr.client_context, reg_index: 0},
+           {:async_error, %{flags: 0, interface_index: 0, error: -65_539}}}
+        )
+
+      assert late_e2 == [{:deliver, :svc1, {:error, :no_memory}}]
+      assert Map.has_key?(m14.operations, svc_hdr.client_context)
+    end
   end
 
   describe "daemon EOF (:eof) fan-out" do

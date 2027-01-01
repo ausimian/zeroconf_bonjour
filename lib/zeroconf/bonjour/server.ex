@@ -154,6 +154,14 @@ defmodule Zeroconf.Bonjour.Server do
   @doc """
   Adds an auxiliary record (`add_record_request`) attached to a previously
   registered service reference.
+
+  Because `mDNSResponder` requires the parent service's `client_context` for
+  all subordinate `add_record`, `update_record`, and `remove_record` requests
+  and leaves `reg_index = 0` in `async_error_op` replies, an auxiliary record
+  shares its parent service's daemon error channel and must share the parent
+  service's `:owner` process. Attempting to attach a child record with a
+  different `:owner` (including calling from another process without specifying
+  the parent service's `:owner`) returns `{:error, :owner_mismatch}`.
   """
   @spec add_record(GenServer.server(), reference(), map(), keyword(), timeout()) ::
           {:ok, reference()} | {:error, term()}
@@ -204,16 +212,24 @@ defmodule Zeroconf.Bonjour.Server do
   Returning `:ok` guarantees only that the `update_record_request` frame (with
   `IPC_FLAGS_NOERRSD`) was encoded and written to the `mDNSResponder` socket,
   not that the daemon accepted or applied the update. `mDNSResponder` sends no
-  reply on success; asynchronous daemon rejections arrive at the record's
-  watcher as `{:bonjour, rec_ref, {:error, reason}}` while keeping the record
-  registration active.
+  reply on success; asynchronous daemon rejections arrive at the owner process
+  without tearing down the underlying registration:
 
-  For standalone `reg_record` handles, `Zeroconf.Bonjour.Machine.Mux` allocates
-  one stable per-record update `client_context` on the first update and reuses
-  it across subsequent updates until cancellation, fatal registration error, or
-  disconnect. This bounds update-routing state to O(1) per active updated
-  record while preserving delayed or reordered errors across back-to-back
-  updates.
+    * For standalone `reg_record` handles, `Zeroconf.Bonjour.Machine.Mux`
+      allocates one stable per-record update `client_context` on the first
+      update and reuses it across subsequent updates until cancellation, fatal
+      registration error, or disconnect. This bounds update-routing state to
+      O(1) per active updated record, delivers all delayed or reordered errors
+      as `{:bonjour, rec_ref, {:error, reason}}`, and drops late errors after
+      cancellation or disconnect.
+    * For service-attached `add_record` handles (which share the parent
+      service's `client_context` and `:owner`, enforced by `add_record/5`),
+      consecutive updates on the same child track a bounded attribution count
+      (up to 64) to deliver errors as `{:bonjour, rec_ref, {:error, reason}}`.
+      Errors from interleaved service/child mutations or additional late errors
+      after child cancellation fall back to
+      `{:bonjour, service_ref, {:error, reason}}` on the same owner process
+      because `mDNSResponder` omits `reg_index` in `async_error_op` replies.
   """
   @spec update_record(GenServer.server(), reference(), map(), timeout()) ::
           :ok | {:error, term()}
@@ -358,7 +374,13 @@ defmodule Zeroconf.Bonjour.Server do
       when is_map(params) and is_list(opts) do
     case resolve_owner(opts, caller_pid) do
       {:ok, owner} ->
-        dispatch_open_op(state, rec_ref, owner, {:add_record, service_ref, rec_ref, params})
+        case check_service_owner(state, service_ref, owner) do
+          :ok ->
+            dispatch_open_op(state, rec_ref, owner, {:add_record, service_ref, rec_ref, params})
+
+          {:error, reason} ->
+            {:reply, {:error, reason}, state}
+        end
 
       {:error, reason} ->
         {:reply, {:error, reason}, state}
@@ -810,6 +832,22 @@ defmodule Zeroconf.Bonjour.Server do
   defp delete_child_watchers(watchers, [{_reg_index, child_ref} | rest]) do
     delete_child_watchers(Map.delete(watchers, child_ref), rest)
   end
+
+  defp check_service_owner(
+         %__MODULE__{mux: %Mux{phase: :connected} = mux} = state,
+         service_ref,
+         owner
+       ) do
+    with {:ok, {:op, ctx}} <- Map.fetch(mux.refs, service_ref),
+         {:ok, %{kind: :reg_service}} <- Map.fetch(mux.operations, ctx),
+         {:ok, service_owner} <- Map.fetch(state.watchers, service_ref) do
+      if service_owner === owner, do: :ok, else: {:error, :owner_mismatch}
+    else
+      _other -> :ok
+    end
+  end
+
+  defp check_service_owner(_state, _service_ref, _owner), do: :ok
 
   # ---------------------------------------------------------------------------
   # Plain-recursion option helpers (Lynx-friendly; no Keyword/Enum dispatch)
