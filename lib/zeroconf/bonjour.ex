@@ -77,6 +77,7 @@ defmodule Zeroconf.Bonjour do
   @default_reconfirm_timeout 4_000
   @default_resolve_timeout 5_000
   @resolve_more_coming_grace_ms 100
+  @resolve_deadline_margin_ms 25
   @default_ttl 120
   @zero_context <<0, 0, 0, 0, 0, 0, 0, 0>>
   @service_types_regtype "_services._dns-sd._udp"
@@ -105,7 +106,8 @@ defmodule Zeroconf.Bonjour do
               instance: Instance.t(),
               deadline: integer() | :infinity,
               latest: map() | nil,
-              grace_timer: reference() | nil
+              grace_timer: reference() | nil,
+              grace_timer_id: reference() | nil
             }
           | %{
               kind: :resolve_address
@@ -254,11 +256,18 @@ defmodule Zeroconf.Bonjour do
   end
 
   defp open_and_await_service(params, opts, state) do
-    case safe_call(fn -> Server.open(state.server, {:reg_service, params}) end) do
+    deadline = deadline_for(state.register_timeout)
+
+    case safe_call(fn ->
+           Server.open(state.server, {:reg_service, params}, [], remaining_ms(deadline))
+         end) do
       {:ok, ref} ->
-        timer_ref = start_pending_timer(ref, state.register_timeout)
+        timer_ref = start_pending_timer(ref, remaining_ms(deadline))
         entry = %{kind: :register_service, opts: opts, timer_ref: timer_ref}
         {:pending, ref, %{state | pending: Map.put(state.pending, ref, entry)}}
+
+      {:error, :timeout} ->
+        {:error, Error.new(:timeout, :register_service), state}
 
       {:error, reason} ->
         {:error, to_publish_error(reason), state}
@@ -476,17 +485,21 @@ defmodule Zeroconf.Bonjour do
          domain: instance.domain
        }}
 
-    case safe_call(fn -> Server.open(state.server, req) end) do
+    case safe_call(fn -> Server.open(state.server, req, [], remaining_ms(deadline)) end) do
       {:ok, ref} ->
         entry = %{
           kind: :resolve_service,
           instance: instance,
           deadline: deadline,
           latest: nil,
-          grace_timer: nil
+          grace_timer: nil,
+          grace_timer_id: nil
         }
 
         {:pending, ref, %{state | pending: Map.put(state.pending, ref, entry)}}
+
+      {:error, :timeout} ->
+        {:error, Error.new(:timeout, :resolve_service), state}
 
       {:error, reason} ->
         {:error, to_error(reason), state}
@@ -495,19 +508,21 @@ defmodule Zeroconf.Bonjour do
 
   @impl Zeroconf.Backend
   def resolve_address(ip, opts, %__MODULE__{} = state) do
+    timeout = Keyword.get(opts, :timeout, @default_resolve_timeout)
+    deadline = deadline_for(timeout)
     interface_index = Keyword.get(opts, :interface_index, 0)
 
     case ip_to_arpa(ip) do
       {:ok, arpa_name} ->
         flags = reverse_query_flags(ip)
-        open_pending_ptr(arpa_name, flags, interface_index, state)
+        open_pending_ptr(arpa_name, flags, interface_index, deadline, state)
 
       {:error, %Error{} = err} ->
         {:error, err, state}
     end
   end
 
-  defp open_pending_ptr(arpa_name, flags, interface_index, state) do
+  defp open_pending_ptr(arpa_name, flags, interface_index, deadline, state) do
     req =
       {:query,
        %{
@@ -518,10 +533,13 @@ defmodule Zeroconf.Bonjour do
          rr_class: Frame.class_in()
        }}
 
-    case safe_call(fn -> Server.open(state.server, req) end) do
+    case safe_call(fn -> Server.open(state.server, req, [], remaining_ms(deadline)) end) do
       {:ok, ref} ->
         entry = %{kind: :resolve_address}
         {:pending, ref, %{state | pending: Map.put(state.pending, ref, entry)}}
+
+      {:error, :timeout} ->
+        {:error, Error.new(:timeout, :resolve_address), state}
 
       {:error, reason} ->
         {:error, to_error(reason), state}
@@ -562,7 +580,7 @@ defmodule Zeroconf.Bonjour do
 
       {entry, next_pending} ->
         cancel_pending_timers(entry)
-        safe_cancel(state.server, ref)
+        safe_cancel_async(state.server, ref)
         {:retired, %{state | pending: next_pending}}
     end
   end
@@ -571,7 +589,7 @@ defmodule Zeroconf.Bonjour do
   def handle_info({:bonjour_pending_timeout, ref}, %__MODULE__{} = state) do
     case Map.pop(state.pending, ref) do
       {%{kind: kind}, next_pending} when kind in [:register_service, :register_record] ->
-        safe_cancel(state.server, ref)
+        safe_cancel_async(state.server, ref)
 
         {:ok, [{:pending_reply, ref, {:error, Error.new(:timeout, kind)}}],
          %{state | pending: next_pending}}
@@ -581,13 +599,15 @@ defmodule Zeroconf.Bonjour do
     end
   end
 
-  def handle_info({:bonjour_resolve_grace, ref}, %__MODULE__{} = state) do
-    case Map.pop(state.pending, ref) do
-      {%{kind: :resolve_service, instance: instance, latest: reply}, next_pending}
+  def handle_info({:bonjour_resolve_grace, ref, timer_id}, %__MODULE__{} = state) do
+    case Map.fetch(state.pending, ref) do
+      {:ok,
+       %{kind: :resolve_service, instance: instance, latest: reply, grace_timer_id: ^timer_id}}
       when not is_nil(reply) ->
-        safe_cancel(state.server, ref)
+        safe_cancel_async(state.server, ref)
         result = build_resolved_service(instance, reply)
-        {:ok, [{:pending_reply, ref, result}], %{state | pending: next_pending}}
+
+        {:ok, [{:pending_reply, ref, result}], %{state | pending: Map.delete(state.pending, ref)}}
 
       _other ->
         {:ok, [], state}
@@ -657,11 +677,18 @@ defmodule Zeroconf.Bonjour do
   end
 
   defp do_register_record(params, state) do
-    case safe_call(fn -> Server.register_record(state.server, params) end) do
+    deadline = deadline_for(state.register_timeout)
+
+    case safe_call(fn ->
+           Server.register_record(state.server, params, [], remaining_ms(deadline))
+         end) do
       {:ok, ref} ->
-        timer_ref = start_pending_timer(ref, state.register_timeout)
+        timer_ref = start_pending_timer(ref, remaining_ms(deadline))
         entry = %{kind: :register_record, timer_ref: timer_ref}
         {:pending, ref, %{state | pending: Map.put(state.pending, ref, entry)}}
+
+      {:error, :timeout} ->
+        {:error, Error.new(:timeout, :register_record), state}
 
       {:error, reason} ->
         {:error, to_publish_error(reason), state}
@@ -774,12 +801,22 @@ defmodule Zeroconf.Bonjour do
     cancel_timer_safe(old_timer)
 
     if more_coming?(reply.flags) do
+      grace_timer_id = make_ref()
       grace_ms = resolve_grace_ms(deadline)
-      new_timer = Process.send_after(self(), {:bonjour_resolve_grace, ref}, grace_ms)
-      updated_entry = %{entry | latest: reply, grace_timer: new_timer}
+
+      new_timer =
+        Process.send_after(self(), {:bonjour_resolve_grace, ref, grace_timer_id}, grace_ms)
+
+      updated_entry = %{
+        entry
+        | latest: reply,
+          grace_timer: new_timer,
+          grace_timer_id: grace_timer_id
+      }
+
       {:ok, [], %{state | pending: Map.put(state.pending, ref, updated_entry)}}
     else
-      safe_cancel(state.server, ref)
+      safe_cancel_async(state.server, ref)
       result = build_resolved_service(instance, reply)
       {:ok, [{:pending_reply, ref, result}], %{state | pending: Map.delete(state.pending, ref)}}
     end
@@ -793,7 +830,7 @@ defmodule Zeroconf.Bonjour do
        )
        when is_nil(latest) or reason == :closed do
     cancel_timer_safe(grace_timer)
-    safe_cancel(state.server, ref)
+    safe_cancel_async(state.server, ref)
 
     {:ok, [{:pending_reply, ref, {:error, to_error(reason)}}],
      %{state | pending: Map.delete(state.pending, ref)}}
@@ -806,7 +843,7 @@ defmodule Zeroconf.Bonjour do
          state
        ) do
     cancel_timer_safe(grace_timer)
-    safe_cancel(state.server, ref)
+    safe_cancel_async(state.server, ref)
     result = build_resolved_service(instance, latest)
     {:ok, [{:pending_reply, ref, result}], %{state | pending: Map.delete(state.pending, ref)}}
   end
@@ -818,7 +855,7 @@ defmodule Zeroconf.Bonjour do
          state
        ) do
     if add_flag?(flags) do
-      safe_cancel(state.server, ref)
+      safe_cancel_async(state.server, ref)
 
       result =
         case decode_wire_domain_name(rdata) do
@@ -847,7 +884,7 @@ defmodule Zeroconf.Bonjour do
          {:error, reason},
          state
        ) do
-    safe_cancel(state.server, ref)
+    safe_cancel_async(state.server, ref)
 
     {:ok, [{:pending_reply, ref, {:error, to_error(reason)}}],
      %{state | pending: Map.delete(state.pending, ref)}}
@@ -882,7 +919,9 @@ defmodule Zeroconf.Bonjour do
   defp resolve_grace_ms(:infinity), do: @resolve_more_coming_grace_ms
 
   defp resolve_grace_ms(deadline) do
-    min(remaining_ms(deadline), @resolve_more_coming_grace_ms)
+    remaining = remaining_ms(deadline)
+    budget = max(remaining - @resolve_deadline_margin_ms, 0)
+    min(budget, @resolve_more_coming_grace_ms)
   end
 
   defp start_pending_timer(_ref, :infinity), do: nil
@@ -1335,6 +1374,10 @@ defmodule Zeroconf.Bonjour do
     :ok
   catch
     :exit, _reason -> :ok
+  end
+
+  defp safe_cancel_async(server, ref) do
+    Server.cancel_async(server, ref)
   end
 
   defp cleanup_failed_server(server, mon) do

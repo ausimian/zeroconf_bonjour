@@ -262,6 +262,15 @@ defmodule Zeroconf.Bonjour.Server do
   end
 
   @doc """
+  Asynchronously cancels an active operation or removes an active registered
+  record without blocking the caller.
+  """
+  @spec cancel_async(GenServer.server(), term()) :: :ok
+  def cancel_async(server, ref) do
+    GenServer.cast(server, {:cancel, ref})
+  end
+
+  @doc """
   Stops the server cleanly, closing any open transport socket.
   """
   @spec stop(GenServer.server(), timeout()) :: :ok
