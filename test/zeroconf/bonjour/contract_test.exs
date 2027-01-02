@@ -420,5 +420,37 @@ defmodule Zeroconf.Bonjour.ContractTest do
       assert :ok = Zeroconf.cancel(ctx.zc, ref)
       Helpers.assert_clean_state(FakeFixture, ctx)
     end
+
+    test "releasing an abandoned stalled registration does not recreate service_meta" do
+      {:ok, ctx} = FakeFixture.start_server([])
+      on_exit(fn -> FakeFixture.stop_server(ctx) end)
+
+      :ok = FakeFixture.script_stalled_register_service(ctx, "AbandonedMeta", self())
+
+      caller =
+        spawn(fn ->
+          Zeroconf.register_service(ctx.zc,
+            name: "AbandonedMeta",
+            type: "_http._tcp",
+            port: 4136
+          )
+        end)
+
+      mon = Process.monitor(caller)
+      assert_receive {:stalled_registration, stall_token}, 2_000
+
+      Process.exit(caller, :kill)
+      assert_receive {:DOWN, ^mon, :process, ^caller, :killed}, 1_000
+
+      Helpers.wait_until(fn ->
+        Helpers.registry_stats(ctx.zc).pending == 0 and
+          FakeFixture.resource_counts(ctx).daemon_handles == 0
+      end)
+
+      :ok = FakeFixture.release_stalled_registration(ctx, stall_token)
+      _ = :sys.get_state(ctx.zc)
+      assert :sys.get_state(ctx.daemon).service_meta == %{}
+      Helpers.assert_clean_state(FakeFixture, ctx)
+    end
   end
 end

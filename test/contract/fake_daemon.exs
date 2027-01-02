@@ -227,7 +227,7 @@ defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
         base_type = req.regtype |> String.split(",", parts: 2) |> hd() |> ensure_dot()
         domain = ensure_dot(req.domain)
         send_reg_service_ok(state.transport, conn_id, ctx, req.name, base_type, domain)
-        put_service_meta(state, ctx, req.name, base_type, domain, 1)
+        maybe_put_active_service_meta(state, ctx, req.name, base_type, domain)
       else
         state
       end
@@ -464,6 +464,14 @@ defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
       _other ->
         send_reg_service_ok(state.transport, conn_id, ctx, req.name, base_type, domain)
         put_service_meta(next_state, ctx, req.name, base_type, domain, 1)
+    end
+  end
+
+  defp maybe_put_active_service_meta(state, ctx, name, base_type, domain) do
+    if Map.has_key?(state.active_ops, ctx) do
+      put_service_meta(state, ctx, name, base_type, domain, 1)
+    else
+      state
     end
   end
 
