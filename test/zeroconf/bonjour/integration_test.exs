@@ -34,7 +34,8 @@ defmodule Zeroconf.Bonjour.IntegrationTest do
       assert registered.txt == txt
       assert registered.subtypes == ["_admin"]
 
-      assert {:ok, browse_ref} = Zeroconf.browse_services(zc, svc_type, domain: "local")
+      assert {:ok, browse_ref} =
+               Zeroconf.browse_services(zc, svc_type, domain: "local", into: self())
 
       instance =
         await_event!(browse_ref, fn
@@ -91,7 +92,7 @@ defmodule Zeroconf.Bonjour.IntegrationTest do
                  txt: initial_txt
                )
 
-      assert {:ok, watch_ref} = Zeroconf.watch_record(zc, fullname, :txt)
+      assert {:ok, watch_ref} = Zeroconf.watch_record(zc, fullname, :txt, into: self())
 
       assert :initial_seen ==
                await_event!(watch_ref, fn
@@ -208,7 +209,7 @@ defmodule Zeroconf.Bonjour.IntegrationTest do
                  port: 41_238
                )
 
-      assert {:ok, types_ref} = Zeroconf.browse_service_types(zc, domain: "local")
+      assert {:ok, types_ref} = Zeroconf.browse_service_types(zc, domain: "local", into: self())
 
       assert :found_type ==
                await_event!(types_ref, fn
@@ -216,7 +217,7 @@ defmodule Zeroconf.Bonjour.IntegrationTest do
                  _other -> :continue
                end)
 
-      assert {:ok, browse_dom_ref} = Zeroconf.browse_domains(zc, type: :browse)
+      assert {:ok, browse_dom_ref} = Zeroconf.browse_domains(zc, type: :browse, into: self())
 
       assert :found_local ==
                await_event!(browse_dom_ref, fn
@@ -224,7 +225,7 @@ defmodule Zeroconf.Bonjour.IntegrationTest do
                  _other -> :continue
                end)
 
-      assert {:ok, reg_dom_ref} = Zeroconf.browse_domains(zc, type: :register)
+      assert {:ok, reg_dom_ref} = Zeroconf.browse_domains(zc, type: :register, into: self())
 
       assert :found_local ==
                await_event!(reg_dom_ref, fn
@@ -261,7 +262,7 @@ defmodule Zeroconf.Bonjour.IntegrationTest do
                |> Zeroconf.query_record(rec_name, :txt, timeout: @event_timeout)
                |> Enum.take(1)
 
-      assert {:ok, watch_ref} = Zeroconf.watch_record(zc, rec_name, :txt)
+      assert {:ok, watch_ref} = Zeroconf.watch_record(zc, rec_name, :txt, into: self())
 
       assert :v1_seen ==
                await_event!(watch_ref, fn
@@ -398,7 +399,8 @@ defmodule Zeroconf.Bonjour.IntegrationTest do
       svc_name = "ZCB Crash #{token}"
       svc_type = "_zcb#{token}._tcp"
 
-      assert {:ok, browse_ref} = Zeroconf.browse_services(zc, svc_type, domain: "local")
+      assert {:ok, browse_ref} =
+               Zeroconf.browse_services(zc, svc_type, domain: "local", into: self())
 
       parent = self()
 
@@ -470,7 +472,7 @@ defmodule Zeroconf.Bonjour.IntegrationTest do
       # Multiple subtypes in a DNS-SD browse regtype are rejected asynchronously by
       # mDNSResponder with kDNSServiceErr_BadParam (-65540).
       assert {:ok, ref} =
-               Zeroconf.browse_services(zc, "_http._tcp,_sub1,_sub2", owner: owner)
+               Zeroconf.browse_services(zc, "_http._tcp,_sub1,_sub2", into: owner)
 
       assert_receive {:owner_event, ^ref,
                       {:error, %Zeroconf.Error{reason: :daemon_error, detail: :bad_param}}},
@@ -488,6 +490,88 @@ defmodule Zeroconf.Bonjour.IntegrationTest do
       assert srv_state.watchers == %{}
       assert srv_state.mux.operations == %{}
       assert Process.info(zc, :monitors) == {:monitors, [{:process, bonjour_server}]}
+    end
+
+    test "browses live mDNSResponder services via lazy stream and into: pid subscription" do
+      zc = start_supervised!({Zeroconf, backend: Zeroconf.Bonjour})
+      bonjour_server = :sys.get_state(zc).backend_state.server
+      token = unique_token()
+      svc_name = "ZCB Stream #{token}"
+      svc_type = "_zcb#{token}._tcp"
+
+      assert {:ok, reg_ref, %Service{}} =
+               Zeroconf.register_service(zc,
+                 name: svc_name,
+                 type: svc_type,
+                 port: 41_242,
+                 domain: "local"
+               )
+
+      # Creating the stream does not open a browse handle on Bonjour until enumerated.
+      stream = Zeroconf.browse_services(zc, svc_type, domain: "local")
+      assert Enumerable.impl_for(stream) != nil
+      assert map_size(:sys.get_state(zc).backend_state.handles) == 1
+      assert map_size(:sys.get_state(bonjour_server).mux.operations) == 1
+
+      # First enumeration via Enum.take/2 discovers the service and cleans up the browse handle.
+      first_events =
+        stream
+        |> Stream.filter(fn
+          {:service_added, %Instance{name: ^svc_name, type: ^svc_type, domain: "local"}} -> true
+          _other -> false
+        end)
+        |> Enum.take(1)
+
+      assert [{:service_added, %Instance{name: ^svc_name, type: ^svc_type, domain: "local"}}] =
+               first_events
+
+      assert map_size(:sys.get_state(zc).backend_state.handles) == 1
+      assert map_size(:sys.get_state(bonjour_server).mux.operations) == 1
+
+      # Direct Enum.take/2 on a re-enumerated stream also discovers events and cleans up cleanly.
+      second_events = Enum.take(stream, 1)
+
+      assert [event] = second_events
+      assert match?({:service_added, %Instance{type: ^svc_type}}, event) or event == :all_for_now
+
+      assert map_size(:sys.get_state(zc).backend_state.handles) == 1
+      assert map_size(:sys.get_state(bonjour_server).mux.operations) == 1
+
+      # Opt-in into: pid delivers {ref, event} directly to a distinct recipient process.
+      parent = self()
+
+      recipient =
+        spawn_link(fn ->
+          receive_loop = fn loop ->
+            receive do
+              :stop ->
+                :ok
+
+              {ref, event} when is_reference(ref) ->
+                send(parent, {:recipient_event, ref, event})
+                loop.(loop)
+            end
+          end
+
+          receive_loop.(receive_loop)
+        end)
+
+      on_exit(fn -> if Process.alive?(recipient), do: send(recipient, :stop) end)
+
+      assert {:ok, browse_ref} =
+               Zeroconf.browse_services(zc, svc_type, domain: "local", into: recipient)
+
+      assert :found ==
+               await_recipient_event!(browse_ref, fn
+                 {:service_added, %Instance{name: ^svc_name, type: ^svc_type, domain: "local"}} ->
+                   {:match, :found}
+
+                 _other ->
+                   :continue
+               end)
+
+      assert :ok = Zeroconf.cancel(zc, browse_ref)
+      assert :ok = Zeroconf.cancel(zc, reg_ref)
     end
   end
 
@@ -523,6 +607,26 @@ defmodule Zeroconf.Bonjour.IntegrationTest do
     after
       remaining ->
         flunk("Timed out waiting for matching {#{inspect(ref)}, ...} event")
+    end
+  end
+
+  defp await_recipient_event!(ref, matcher, timeout \\ @event_timeout) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+    do_await_recipient_event!(ref, matcher, deadline)
+  end
+
+  defp do_await_recipient_event!(ref, matcher, deadline) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {:recipient_event, ^ref, event} ->
+        case matcher.(event) do
+          {:match, value} -> value
+          :continue -> do_await_recipient_event!(ref, matcher, deadline)
+        end
+    after
+      remaining ->
+        flunk("Timed out waiting for matching {:recipient_event, #{inspect(ref)}, ...} event")
     end
   end
 end
