@@ -25,6 +25,9 @@ defmodule Zeroconf.Bonjour do
       leaving a 1s grace margin below `Zeroconf.Server`'s default `5_000` ms
       call timeout).
 
+  Unknown or duplicate keys in `:backend_opts` fail initialization with
+  `{:error, %Zeroconf.Error{reason: :invalid_option}}`.
+
   ## Asynchronous Record & Service Updates
 
   `update_record/4` and `update_service_txt/3` send `update_record_request`
@@ -70,7 +73,7 @@ defmodule Zeroconf.Bonjour do
   alias Zeroconf.Bonjour.Transport.Socket
   alias Zeroconf.Bonjour.Wire.Frame
   alias Zeroconf.Codec.{DnsName, Rdata, Txt}
-  alias Zeroconf.{Error, Instance, Record, Service}
+  alias Zeroconf.{Error, Instance, Options, Record, Service}
 
   @default_connect_timeout 5_000
   @default_register_timeout 4_000
@@ -79,8 +82,17 @@ defmodule Zeroconf.Bonjour do
   @resolve_more_coming_grace_ms 100
   @resolve_deadline_margin_ms 40
   @default_ttl 120
+  @max_u32 0xFFFF_FFFF
   @zero_context <<0, 0, 0, 0, 0, 0, 0, 0>>
   @service_types_regtype "_services._dns-sd._udp"
+  @init_opt_keys [
+    :path,
+    :transport,
+    :transport_opts,
+    :connect_timeout,
+    :register_timeout,
+    :reconfirm_timeout
+  ]
 
   @type handle_kind ::
           :service
@@ -151,23 +163,24 @@ defmodule Zeroconf.Bonjour do
 
   defp parse_init_opts(opts) do
     with :ok <- validate_keyword(opts, :opts),
-         {:ok, transport} <- validate_transport(Keyword.get(opts, :transport, Socket)),
+         {:ok, map} <- collect_init_opts(opts, %{}),
+         {:ok, transport} <- validate_transport(Map.get(map, :transport, Socket)),
          {:ok, base_transport_opts} <-
-           validate_transport_opts(Keyword.get(opts, :transport_opts, [])),
-         {:ok, path} <- validate_optional_path(Keyword.fetch(opts, :path)),
+           validate_transport_opts(Map.get(map, :transport_opts, [])),
+         {:ok, path} <- validate_optional_path(Map.fetch(map, :path)),
          {:ok, connect_timeout} <-
            validate_timeout(
-             Keyword.get(opts, :connect_timeout, @default_connect_timeout),
+             Map.get(map, :connect_timeout, @default_connect_timeout),
              :connect_timeout
            ),
          {:ok, register_timeout} <-
            validate_timeout(
-             Keyword.get(opts, :register_timeout, @default_register_timeout),
+             Map.get(map, :register_timeout, @default_register_timeout),
              :register_timeout
            ),
          {:ok, reconfirm_timeout} <-
            validate_timeout(
-             Keyword.get(opts, :reconfirm_timeout, @default_reconfirm_timeout),
+             Map.get(map, :reconfirm_timeout, @default_reconfirm_timeout),
              :reconfirm_timeout
            ) do
       transport_opts =
@@ -316,20 +329,21 @@ defmodule Zeroconf.Bonjour do
     ttl = Keyword.get(opts, :ttl, @default_ttl)
     shared = Keyword.get(opts, :shared, false)
 
-    case Rdata.encode_ip(ip) do
-      {:ok, rr_type_atom, rdata} ->
-        params = %{
-          flags: record_scope_flag(shared),
-          interface_index: interface_index,
-          fullname: hostname,
-          rr_type: rr_type_to_int(rr_type_atom),
-          rr_class: Frame.class_in(),
-          rdata: rdata,
-          ttl: ttl
-        }
+    with :ok <- Options.validate_publish_ttl(ttl),
+         {:ok, rr_type_atom, rdata} <- Rdata.encode_ip(ip),
+         {:ok, rr_type} <- encode_rr_type(rr_type_atom) do
+      params = %{
+        flags: record_scope_flag(shared),
+        interface_index: interface_index,
+        fullname: hostname,
+        rr_type: rr_type,
+        rr_class: Frame.class_in(),
+        rdata: rdata,
+        ttl: ttl
+      }
 
-        do_register_record(params, opts, state)
-
+      do_register_record(params, opts, state)
+    else
       {:error, %Error{} = err} ->
         {:error, err, state}
     end
@@ -339,17 +353,24 @@ defmodule Zeroconf.Bonjour do
   def register_record(%Record{} = record, opts, %__MODULE__{} = state) do
     shared = Keyword.get(opts, :shared, false)
 
-    params = %{
-      flags: record_register_flags(record.name, shared),
-      interface_index: record.interface_index,
-      fullname: record.name,
-      rr_type: rr_type_to_int(record.type),
-      rr_class: rr_class_to_int(record.class),
-      rdata: record.rdata,
-      ttl: record.ttl
-    }
+    with :ok <- Options.validate_publish_ttl(record.ttl),
+         {:ok, rr_type} <- encode_rr_type(record.type),
+         {:ok, rr_class} <- encode_rr_class(record.class) do
+      params = %{
+        flags: record_register_flags(record.name, shared),
+        interface_index: record.interface_index,
+        fullname: record.name,
+        rr_type: rr_type,
+        rr_class: rr_class,
+        rdata: record.rdata,
+        ttl: record.ttl
+      }
 
-    do_register_record(params, opts, state)
+      do_register_record(params, opts, state)
+    else
+      {:error, %Error{} = err} ->
+        {:error, err, state}
+    end
   end
 
   @doc """
@@ -378,10 +399,12 @@ defmodule Zeroconf.Bonjour do
 
   defp send_record_update(handle, rdata, opts, state) do
     ttl = Keyword.get(opts, :ttl, @default_ttl)
-    params = %{flags: 0, rdata: rdata, ttl: ttl}
 
-    case safe_call(fn -> Server.update_record(state.server, handle, params) end) do
-      :ok -> {:ok, state}
+    with :ok <- Options.validate_publish_ttl(ttl),
+         params = %{flags: 0, rdata: rdata, ttl: ttl},
+         :ok <- safe_call(fn -> Server.update_record(state.server, handle, params) end) do
+      {:ok, state}
+    else
       {:error, reason} -> {:error, to_error(reason), state}
     end
   end
@@ -440,17 +463,23 @@ defmodule Zeroconf.Bonjour do
     rr_class = Keyword.get(opts, :class, :in)
     interface_index = Keyword.get(opts, :interface_index, 0)
 
-    req =
-      {:query,
-       %{
-         flags: 0,
-         interface_index: interface_index,
-         name: name,
-         rr_type: rr_type_to_int(rr_type),
-         rr_class: rr_class_to_int(rr_class)
-       }}
+    with {:ok, rr_type_code} <- encode_rr_type(rr_type),
+         {:ok, rr_class_code} <- encode_rr_class(rr_class) do
+      req =
+        {:query,
+         %{
+           flags: 0,
+           interface_index: interface_index,
+           name: name,
+           rr_type: rr_type_code,
+           rr_class: rr_class_code
+         }}
 
-    open_watch(req, :watch_record, state)
+      open_watch(req, :watch_record, state)
+    else
+      {:error, %Error{} = err} ->
+        {:error, err, state}
+    end
   end
 
   @impl Zeroconf.Backend
@@ -548,19 +577,20 @@ defmodule Zeroconf.Bonjour do
 
   @impl Zeroconf.Backend
   def reconfirm_record(%Record{} = record, %__MODULE__{} = state) do
-    params = %{
-      flags: 0,
-      interface_index: record.interface_index,
-      fullname: record.name,
-      rr_type: rr_type_to_int(record.type),
-      rr_class: rr_class_to_int(record.class),
-      rdata: record.rdata
-    }
-
-    case Frame.encode_request({:reconfirm_record, params}, @zero_context, 0, 0) do
-      {:ok, frame} ->
-        send_oneshot_reconfirm(frame, state)
-
+    with :ok <- Options.validate_observed_ttl(record.ttl),
+         {:ok, rr_type} <- encode_rr_type(record.type),
+         {:ok, rr_class} <- encode_rr_class(record.class),
+         params = %{
+           flags: 0,
+           interface_index: record.interface_index,
+           fullname: record.name,
+           rr_type: rr_type,
+           rr_class: rr_class,
+           rdata: record.rdata
+         },
+         {:ok, frame} <- Frame.encode_request({:reconfirm_record, params}, @zero_context, 0, 0) do
+      send_oneshot_reconfirm(frame, state)
+    else
       {:error, reason} ->
         {:error, to_error(reason), state}
     end
@@ -1090,21 +1120,26 @@ defmodule Zeroconf.Bonjour do
   end
 
   defp translate_event(ref, :watch_record, {:query_reply, reply}) do
-    record = %Record{
-      name: trim_trailing_dot(reply.name),
-      type: int_to_rr_type(reply.rr_type),
-      class: int_to_rr_class(reply.rr_class),
-      rdata: reply.rdata,
-      ttl: reply.ttl,
-      interface_index: reply.interface_index
-    }
+    with {:ok, rr_type} <- Record.code_to_rr_type(reply.rr_type),
+         {:ok, rr_class} <- Record.code_to_rr_class(reply.rr_class) do
+      record = %Record{
+        name: trim_trailing_dot(reply.name),
+        type: rr_type,
+        class: rr_class,
+        rdata: reply.rdata,
+        ttl: reply.ttl,
+        interface_index: reply.interface_index
+      }
 
-    event =
-      if add_flag?(reply.flags),
-        do: {:record_added, record},
-        else: {:record_removed, record}
+      event =
+        if add_flag?(reply.flags),
+          do: {:record_added, record},
+          else: {:record_removed, record}
 
-    maybe_with_all_for_now(ref, event, reply.flags)
+      maybe_with_all_for_now(ref, event, reply.flags)
+    else
+      :error -> []
+    end
   end
 
   defp translate_event(ref, {:watch_host, family}, {:addrinfo, reply}) do
@@ -1150,7 +1185,24 @@ defmodule Zeroconf.Bonjour do
     if Keyword.keyword?(opts), do: :ok, else: {:error, Error.new(:invalid_option, {key, opts})}
   end
 
-  defp validate_transport(mod) when is_atom(mod) and not is_nil(mod), do: {:ok, mod}
+  defp collect_init_opts([], acc), do: {:ok, acc}
+
+  defp collect_init_opts([{key, val} | rest], acc) do
+    cond do
+      key not in @init_opt_keys ->
+        {:error, Error.new(:invalid_option, {:unknown_option, key})}
+
+      Map.has_key?(acc, key) ->
+        {:error, Error.new(:invalid_option, {:duplicate_option, key})}
+
+      true ->
+        collect_init_opts(rest, Map.put(acc, key, val))
+    end
+  end
+
+  defp validate_transport(mod) when is_atom(mod) and not is_nil(mod) and not is_boolean(mod),
+    do: {:ok, mod}
+
   defp validate_transport(other), do: {:error, Error.new(:invalid_option, {:transport, other})}
 
   defp validate_transport_opts(opts) do
@@ -1173,7 +1225,10 @@ defmodule Zeroconf.Bonjour do
   end
 
   defp validate_timeout(:infinity, _key), do: {:ok, :infinity}
-  defp validate_timeout(ms, _key) when is_integer(ms) and ms >= 0, do: {:ok, ms}
+
+  defp validate_timeout(ms, _key) when is_integer(ms) and ms >= 0 and ms <= @max_u32,
+    do: {:ok, ms}
+
   defp validate_timeout(other, key), do: {:error, Error.new(:invalid_option, {key, other})}
 
   defp maybe_put_new(opts, _key, nil), do: opts
@@ -1320,27 +1375,19 @@ defmodule Zeroconf.Bonjour do
   defp matches_family?({_, _, _, _, _, _, _, _}, :any), do: true
   defp matches_family?(_ip, _family), do: false
 
-  defp rr_type_to_int(:a), do: Frame.type_a()
-  defp rr_type_to_int(:aaaa), do: Frame.type_aaaa()
-  defp rr_type_to_int(:txt), do: Frame.type_txt()
-  defp rr_type_to_int(:ptr), do: Frame.type_ptr()
-  defp rr_type_to_int(:srv), do: Frame.type_srv()
-  defp rr_type_to_int(:cname), do: Frame.type_cname()
-  defp rr_type_to_int(int) when is_integer(int), do: int
+  defp encode_rr_type(rr_type) do
+    case Record.rr_type_to_code(rr_type) do
+      {:ok, code} -> {:ok, code}
+      :error -> {:error, Error.new(:invalid_option, {:type, rr_type})}
+    end
+  end
 
-  defp int_to_rr_type(1), do: :a
-  defp int_to_rr_type(5), do: :cname
-  defp int_to_rr_type(12), do: :ptr
-  defp int_to_rr_type(16), do: :txt
-  defp int_to_rr_type(28), do: :aaaa
-  defp int_to_rr_type(33), do: :srv
-  defp int_to_rr_type(int) when is_integer(int), do: int
-
-  defp rr_class_to_int(:in), do: Frame.class_in()
-  defp rr_class_to_int(int) when is_integer(int), do: int
-
-  defp int_to_rr_class(1), do: :in
-  defp int_to_rr_class(int) when is_integer(int), do: int
+  defp encode_rr_class(rr_class) do
+    case Record.rr_class_to_code(rr_class) do
+      {:ok, code} -> {:ok, code}
+      :error -> {:error, Error.new(:invalid_option, {:class, rr_class})}
+    end
+  end
 
   defp add_flag?(flags), do: band(flags, Frame.flag_add()) != 0
   defp more_coming?(flags), do: band(flags, Frame.flag_more_coming()) != 0

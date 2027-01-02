@@ -1556,6 +1556,300 @@ defmodule Zeroconf.BonjourTest do
     end
   end
 
+  describe "option validation and portable input ranges (C15)" do
+    test "rejects unknown and duplicate backend_opts in Zeroconf.start_link/1 and Bonjour.init/1 without connecting" do
+      Process.flag(:trap_exit, true)
+      {:ok, transport} = FakeTransport.start_link()
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :bogus_opt}}} =
+               Zeroconf.start_link(
+                 backend: Zeroconf.Bonjour,
+                 backend_opts: [
+                   transport: FakeTransport,
+                   transport_opts: [endpoint: transport],
+                   bogus_opt: true
+                 ]
+               )
+
+      assert {:error,
+              %Error{reason: :invalid_option, detail: {:duplicate_option, :connect_timeout}}} =
+               Zeroconf.start_link(
+                 backend: Zeroconf.Bonjour,
+                 backend_opts: [
+                   transport: FakeTransport,
+                   transport_opts: [endpoint: transport],
+                   connect_timeout: 500,
+                   connect_timeout: 1_000
+                 ]
+               )
+
+      assert {:error,
+              %Error{reason: :invalid_option, detail: {:unknown_option, :conenct_timeout}}} =
+               Zeroconf.Bonjour.init(conenct_timeout: 500)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :path}}} =
+               Zeroconf.Bonjour.init(path: "/tmp/a", path: "/tmp/b")
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:transport, true}}} =
+               Zeroconf.Bonjour.init(transport: true)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:connect_timeout, 0x1_0000_0000}}} =
+               Zeroconf.Bonjour.init(connect_timeout: 0x1_0000_0000)
+
+      assert FakeTransport.connect_opts_history(transport) == []
+    end
+
+    test "rejects misspelled, unknown, and duplicate public options before sending wire frames" do
+      {zc, transport} = start_zeroconf_bonjour()
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :interfce_index}}} =
+               Zeroconf.register_service(zc,
+                 name: "Bad Ifi",
+                 type: "_http._tcp",
+                 port: 4000,
+                 interfce_index: 4
+               )
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :subtype}}} =
+               Zeroconf.register_service(zc,
+                 name: "Bad Subtype",
+                 type: "_http._tcp",
+                 port: 4000,
+                 subtype: "_admin"
+               )
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :ownr}}} =
+               Zeroconf.browse_services(zc, "_http._tcp", ownr: self())
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :domain}}} =
+               Zeroconf.browse_services(zc, "_http._tcp", domain: "local", domain: "corp")
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :interfce_index}}} =
+               Zeroconf.register_alias(zc, "bad-opt.local", {10, 0, 0, 1}, interfce_index: 4)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :ttl}}} =
+               Zeroconf.register_alias(zc, "dup-ttl.local", {10, 0, 0, 1}, ttl: 60, ttl: 120)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :ownr}}} =
+               Zeroconf.watch_record(zc, "bad-watch.local", :txt, ownr: self())
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :interfce_index}}} =
+               Zeroconf.resolve_address(zc, {127, 0, 0, 1}, interfce_index: 4)
+
+      assert_raise Error, fn ->
+        Zeroconf.resolve_host(zc, "bad-host.local", interfce_index: 4)
+      end
+
+      assert_raise Error, fn ->
+        Zeroconf.query_record(zc, "bad-query.local", :txt, class: :in, class: :in)
+      end
+
+      assert {:error, :timeout} = FakeTransport.peer_recv(transport, 1, 30)
+    end
+
+    test "rejects out-of-range publication TTL, oversized rdata, and invalid rr_type/rr_class before wire traffic" do
+      {zc, transport} = start_zeroconf_bonjour()
+      owner = self()
+      oversized = :binary.copy(<<1>>, 65_536)
+
+      # Register one valid record so we can also exercise update_record validation.
+      valid_rec = %Record{name: "valid.local", type: :txt, rdata: <<3, "v=1">>, ttl: 120}
+      reg_task = Task.async(fn -> Zeroconf.register_record(zc, valid_rec, owner: owner) end)
+      {:ok, reg_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 2, client_context: reg_ctx}, _} = Frame.decode_frame(reg_wire)
+
+      {:ok, ack} =
+        Frame.encode_reply(
+          {:reg_record_reply, %{flags: 0, interface_index: 0, error: 0}},
+          reg_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, ack)
+      assert {:ok, ref} = Task.await(reg_task, 2_000)
+
+      # Publication TTL range (1..0xFFFF_FFFF) on register_alias, register_record, and update_record.
+      for bad_ttl <- [0, -1, 0x1_0000_0000] do
+        assert {:error, %Error{reason: :invalid_option, detail: {:ttl, ^bad_ttl}}} =
+                 Zeroconf.register_alias(zc, "bad-ttl.local", {10, 0, 0, 2}, ttl: bad_ttl)
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:ttl, ^bad_ttl}}} =
+                 Zeroconf.register_record(zc, %{valid_rec | name: "bad-rec.local", ttl: bad_ttl})
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:ttl, ^bad_ttl}}} =
+                 Zeroconf.update_record(zc, ref, <<3, "v=2">>, ttl: bad_ttl)
+      end
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:ttl, nil}}} =
+               Zeroconf.register_record(zc, %{valid_rec | name: "nil-ttl.local", ttl: nil})
+
+      # Oversized rdata (> 65_535 bytes).
+      assert {:error, %Error{reason: :invalid_option, detail: {:rdata, :too_long}}} =
+               Zeroconf.register_record(zc, %{valid_rec | name: "big.local", rdata: oversized})
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:rdata, :too_long}}} =
+               Zeroconf.update_record(zc, ref, oversized, ttl: 60)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:rdata, :too_long}}} =
+               Zeroconf.reconfirm_record(zc, %{valid_rec | rdata: oversized, ttl: nil})
+
+      # Invalid rr_type: 0 and rr_class: 0.
+      assert {:error, %Error{reason: :invalid_option, detail: {:type, 0}}} =
+               Zeroconf.register_record(zc, %{valid_rec | name: "bad-type.local", type: 0})
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:class, 0}}} =
+               Zeroconf.register_record(zc, %{valid_rec | name: "bad-class.local", class: 0})
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:type, 0}}} =
+               Zeroconf.watch_record(zc, "bad-watch.local", 0)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:class, 0}}} =
+               Zeroconf.watch_record(zc, "bad-watch.local", :txt, class: 0)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:type, 0}}} =
+               Zeroconf.reconfirm_record(zc, %{valid_rec | type: 0, ttl: nil})
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:class, 0}}} =
+               Zeroconf.reconfirm_record(zc, %{valid_rec | class: 0, ttl: nil})
+
+      # Direct backend callbacks also guard publication TTL and RR type/class before wire traffic.
+      state = :sys.get_state(zc).backend_state
+      [backend_ref] = Map.keys(state.handles)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:ttl, 0}}, ^state} =
+               Zeroconf.Bonjour.register_alias("direct.local", {10, 0, 0, 3}, [ttl: 0], state)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:ttl, 0x1_0000_0000}}, ^state} =
+               Zeroconf.Bonjour.register_record(%{valid_rec | ttl: 0x1_0000_0000}, [], state)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:ttl, 0}}, ^state} =
+               Zeroconf.Bonjour.update_record(backend_ref, <<3, "v=2">>, [ttl: 0], state)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:type, 0}}, ^state} =
+               Zeroconf.Bonjour.watch_record("direct.local", 0, [], state)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:class, 0}}, ^state} =
+               Zeroconf.Bonjour.reconfirm_record(%{valid_rec | class: 0, ttl: nil}, state)
+
+      for bad_observed_ttl <- [-1, 0x1_0000_0000] do
+        assert {:error, %Error{reason: :invalid_option, detail: {:ttl, ^bad_observed_ttl}},
+                ^state} =
+                 Zeroconf.Bonjour.reconfirm_record(%{valid_rec | ttl: bad_observed_ttl}, state)
+      end
+
+      # Zero wire frames sent on the shared connection and zero one-shot reconfirm sockets opened.
+      assert {:error, :timeout} = FakeTransport.peer_recv(transport, 1, 30)
+      assert length(FakeTransport.connect_opts_history(transport)) == 1
+
+      assert :ok = Zeroconf.cancel(zc, ref)
+    end
+
+    test "reconfirm_record accepts observed %Record{ttl: nil} and watch_record uses Record RR helpers" do
+      {zc, transport} = start_zeroconf_bonjour()
+
+      observed_nil_ttl = %Record{
+        name: "observed.local",
+        type: :a,
+        class: :in,
+        rdata: <<192, 168, 1, 10>>,
+        ttl: nil,
+        interface_index: 4
+      }
+
+      reconf_task = Task.async(fn -> Zeroconf.reconfirm_record(zc, observed_nil_ttl) end)
+      {:ok, 2, reconf_wire} = FakeTransport.peer_recv_any(transport, 2_000)
+
+      assert {:ok, %Header{op: 9, ipc_flags: 0}, {:reconfirm_record, decoded}} =
+               Frame.decode_frame(reconf_wire)
+
+      assert decoded.fullname == "observed.local"
+      assert decoded.rr_type == 1
+      assert decoded.rr_class == 1
+      assert decoded.rdata == <<192, 168, 1, 10>>
+      assert decoded.interface_index == 4
+
+      :ok = FakeTransport.peer_send(transport, 2, <<0, 0, 0, 0>>)
+      assert :ok = Task.await(reconf_task, 2_000)
+      assert FakeTransport.conn_closed?(transport, 2)
+
+      # Watch custom numeric RR type (99) and class (3), and observe a goodbye reply with ttl: 0.
+      assert {:ok, watch_ref} = Zeroconf.watch_record(zc, "custom.local", 99, class: 3)
+      {:ok, watch_wire} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, %Header{op: 8, client_context: watch_ctx}, {:query, q}} =
+        Frame.decode_frame(watch_wire)
+
+      assert q.rr_type == 99
+      assert q.rr_class == 3
+
+      # Malformed replies with rr_type: 0 or rr_class: 0 are dropped while valid numeric codes pass.
+      {:ok, bad_type_wire} =
+        Frame.encode_reply(
+          {:query_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "custom.local.",
+             rr_type: 0,
+             rr_class: 3,
+             rdata: <<1, 2, 3>>,
+             ttl: 60
+           }},
+          watch_ctx
+        )
+
+      {:ok, bad_class_wire} =
+        Frame.encode_reply(
+          {:query_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "custom.local.",
+             rr_type: 99,
+             rr_class: 0,
+             rdata: <<1, 2, 3>>,
+             ttl: 60
+           }},
+          watch_ctx
+        )
+
+      {:ok, goodbye_wire} =
+        Frame.encode_reply(
+          {:query_reply,
+           %{
+             flags: 0,
+             interface_index: 4,
+             error: 0,
+             name: "custom.local.",
+             rr_type: 99,
+             rr_class: 3,
+             rdata: <<1, 2, 3>>,
+             ttl: 0
+           }},
+          watch_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, bad_type_wire <> bad_class_wire <> goodbye_wire)
+
+      assert_receive {:zeroconf, ^watch_ref,
+                      {:record_removed,
+                       %Record{
+                         name: "custom.local",
+                         type: 99,
+                         class: 3,
+                         rdata: <<1, 2, 3>>,
+                         ttl: 0,
+                         interface_index: 4
+                       }}},
+                     2_000
+
+      assert_receive {:zeroconf, ^watch_ref, :all_for_now}, 2_000
+      refute_received {:zeroconf, ^watch_ref, _}
+      assert :ok = Zeroconf.cancel(zc, watch_ref)
+    end
+  end
+
   describe "non-blocking pending requests (C8)" do
     test "stalled infinite reverse lookup never blocks browse, events, cancel, or owner-death cleanup" do
       {zc, transport} = start_zeroconf_bonjour()
