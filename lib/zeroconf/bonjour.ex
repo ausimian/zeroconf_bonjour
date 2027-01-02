@@ -79,6 +79,7 @@ defmodule Zeroconf.Bonjour do
   @default_register_timeout 4_000
   @default_reconfirm_timeout 4_000
   @default_resolve_timeout 5_000
+  @default_watch_timeout 5_000
   @resolve_more_coming_grace_ms 100
   @resolve_deadline_margin_ms 40
   @default_ttl 120
@@ -423,7 +424,7 @@ defmodule Zeroconf.Bonjour do
          domain: domain
        }}
 
-    open_watch(req, :browse_services, state)
+    open_watch(req, :browse_services, opts, state)
   end
 
   @impl Zeroconf.Backend
@@ -440,7 +441,7 @@ defmodule Zeroconf.Bonjour do
          domain: domain
        }}
 
-    open_watch(req, :browse_service_types, state)
+    open_watch(req, :browse_service_types, opts, state)
   end
 
   @impl Zeroconf.Backend
@@ -455,7 +456,7 @@ defmodule Zeroconf.Bonjour do
       end
 
     req = {:enumeration, %{flags: flags, interface_index: interface_index}}
-    open_watch(req, :browse_domains, state)
+    open_watch(req, :browse_domains, opts, state)
   end
 
   @impl Zeroconf.Backend
@@ -475,7 +476,7 @@ defmodule Zeroconf.Bonjour do
            rr_class: rr_class_code
          }}
 
-      open_watch(req, :watch_record, state)
+      open_watch(req, :watch_record, opts, state)
     else
       {:error, %Error{} = err} ->
         {:error, err, state}
@@ -496,7 +497,7 @@ defmodule Zeroconf.Bonjour do
          hostname: hostname
        }}
 
-    open_watch(req, {:watch_host, family}, state)
+    open_watch(req, {:watch_host, family}, opts, state)
   end
 
   @impl Zeroconf.Backend
@@ -709,15 +710,23 @@ defmodule Zeroconf.Bonjour do
   # Pending request & one-shot helpers
   # ---------------------------------------------------------------------------
 
-  defp open_watch(req, kind, state) do
-    case safe_call(fn -> Server.open(state.server, req) end) do
+  defp open_watch(req, kind, opts, state) do
+    deadline = deadline_from_opts(opts, @default_watch_timeout)
+
+    case safe_call(fn -> Server.open(state.server, req, [], remaining_ms(deadline)) end) do
       {:ok, ref} ->
         {:ok, ref, %{state | handles: Map.put(state.handles, ref, kind)}}
+
+      {:error, :timeout} ->
+        {:error, Error.new(:timeout, watch_op_name(kind)), state}
 
       {:error, reason} ->
         {:error, to_error(reason), state}
     end
   end
+
+  defp watch_op_name({:watch_host, _family}), do: :watch_host
+  defp watch_op_name(kind), do: kind
 
   defp do_register_record(params, opts, state) do
     deadline = register_deadline(opts, state.register_timeout)
@@ -1094,7 +1103,7 @@ defmodule Zeroconf.Bonjour do
         do: {:service_added, instance},
         else: {:service_removed, instance}
 
-    maybe_with_all_for_now(ref, event, reply.flags)
+    [{:event, ref, event}]
   end
 
   defp translate_event(ref, :browse_service_types, {:browse_reply, reply}) do
@@ -1105,7 +1114,7 @@ defmodule Zeroconf.Bonjour do
         do: {:service_type_added, svc_type, svc_domain, reply.interface_index},
         else: {:service_type_removed, svc_type, svc_domain, reply.interface_index}
 
-    maybe_with_all_for_now(ref, event, reply.flags)
+    [{:event, ref, event}]
   end
 
   defp translate_event(ref, :browse_domains, {:enumeration_reply, reply}) do
@@ -1116,7 +1125,7 @@ defmodule Zeroconf.Bonjour do
         do: {:domain_added, domain, reply.interface_index},
         else: {:domain_removed, domain, reply.interface_index}
 
-    maybe_with_all_for_now(ref, event, reply.flags)
+    [{:event, ref, event}]
   end
 
   defp translate_event(ref, :watch_record, {:query_reply, reply}) do
