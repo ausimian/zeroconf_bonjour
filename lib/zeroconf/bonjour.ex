@@ -83,6 +83,7 @@ defmodule Zeroconf.Bonjour do
   @resolve_more_coming_grace_ms 100
   @resolve_deadline_margin_ms 40
   @default_ttl 120
+  @max_txt_history 64
   @max_u32 0xFFFF_FFFF
   @zero_context <<0, 0, 0, 0, 0, 0, 0, 0>>
   @service_types_regtype "_services._dns-sd._udp"
@@ -95,8 +96,14 @@ defmodule Zeroconf.Bonjour do
     :reconfirm_timeout
   ]
 
+  @type service_handle :: %{
+          service: Service.t(),
+          base_txt: Service.txt(),
+          txt_history: [Service.txt()]
+        }
+
   @type handle_kind ::
-          {:service, Service.t()}
+          {:service, service_handle()}
           | :record
           | :browse_services
           | :browse_service_types
@@ -299,8 +306,8 @@ defmodule Zeroconf.Bonjour do
   @impl Zeroconf.Backend
   def update_service_txt(handle, txt, %__MODULE__{} = state) do
     case Map.fetch(state.handles, handle) do
-      {:ok, {:service, %Service{} = service}} ->
-        encode_and_update_service_txt(handle, service, txt, state)
+      {:ok, {:service, service_entry}} ->
+        encode_and_update_service_txt(handle, service_entry, txt, state)
 
       {:ok, _other_kind} ->
         {:error, Error.new(:invalid_state, :not_a_service), state}
@@ -310,18 +317,18 @@ defmodule Zeroconf.Bonjour do
     end
   end
 
-  defp encode_and_update_service_txt(handle, service, txt, state) do
+  defp encode_and_update_service_txt(handle, service_entry, txt, state) do
     case Txt.encode(txt) do
-      {:ok, txt_wire} -> send_service_txt_update(handle, service, txt, txt_wire, state)
+      {:ok, txt_wire} -> send_service_txt_update(handle, service_entry, txt, txt_wire, state)
       {:error, %Error{} = err} -> {:error, err, state}
     end
   end
 
-  defp send_service_txt_update(handle, service, txt, txt_wire, state) do
+  defp send_service_txt_update(handle, service_entry, txt, txt_wire, state) do
     case safe_call(fn -> Server.update_service_txt(state.server, handle, txt_wire, 0) end) do
       :ok ->
-        updated_service = %{service | txt: txt}
-        {:ok, %{state | handles: Map.put(state.handles, handle, {:service, updated_service})}}
+        updated_entry = push_service_txt(service_entry, txt)
+        {:ok, %{state | handles: Map.put(state.handles, handle, {:service, updated_entry})}}
 
       {:error, reason} ->
         {:error, to_error(reason), state}
@@ -775,10 +782,31 @@ defmodule Zeroconf.Bonjour do
 
   defp handle_active_bonjour(ref, {:reg_service_reply, %{error: 0} = reply}, state) do
     case Map.fetch(state.handles, ref) do
-      {:ok, {:service, %Service{} = service}} ->
-        handle_service_rename_reply(ref, service, reply, state)
+      {:ok, {:service, service_entry}} ->
+        handle_service_rename_reply(ref, service_entry, reply, state)
 
       _other ->
+        {:ok, [], state}
+    end
+  end
+
+  defp handle_active_bonjour(ref, {:error, reason}, state) do
+    case Map.fetch(state.handles, ref) do
+      {:ok, {:service, service_entry}} ->
+        # mDNSResponder's IPC_FLAGS_NOERRSD update_record_request for
+        # TXT_RECORD_INDEX sends no success ack and carries no per-update ID in
+        # async_error_op (client_context = service_ctx, reg_index = 0). LIFO
+        # rollback pops the latest rejected TXT update while preserving
+        # previously accepted updates.
+        rolled_back = pop_service_txt(service_entry)
+        next_state = %{state | handles: Map.put(state.handles, ref, {:service, rolled_back})}
+        {:ok, [{:event, ref, {:error, to_error(reason)}}], next_state}
+
+      {:ok, kind} ->
+        events = translate_event(ref, kind, {:error, reason})
+        {:ok, events, state}
+
+      :error ->
         {:ok, [], state}
     end
   end
@@ -794,7 +822,7 @@ defmodule Zeroconf.Bonjour do
     end
   end
 
-  defp handle_service_rename_reply(ref, %Service{} = service, reply, state) do
+  defp handle_service_rename_reply(ref, %{service: %Service{} = service} = entry, reply, state) do
     if add_flag?(reply.flags) do
       # mDNSResponder sets interfaceIndex = 0 in reg_service_reply_op even
       # when the registration was scoped to a specific interface.
@@ -810,7 +838,8 @@ defmodule Zeroconf.Bonjour do
       }
 
       if service_identity_changed?(service, updated_service) do
-        next_state = %{state | handles: Map.put(state.handles, ref, {:service, updated_service})}
+        next_entry = %{entry | service: updated_service}
+        next_state = %{state | handles: Map.put(state.handles, ref, {:service, next_entry})}
         {:ok, [{:event, ref, {:service_renamed, updated_service}}], next_state}
       else
         {:ok, [], state}
@@ -819,6 +848,41 @@ defmodule Zeroconf.Bonjour do
       {:ok, [], state}
     end
   end
+
+  defp push_service_txt(%{service: service, base_txt: base_txt, txt_history: history}, txt) do
+    {next_history, next_base} = trim_txt_history([txt | history], base_txt, @max_txt_history)
+
+    %{
+      service: %{service | txt: txt},
+      base_txt: next_base,
+      txt_history: next_history
+    }
+  end
+
+  defp trim_txt_history(history, base_txt, max_len) do
+    if length(history) > max_len do
+      {kept, [dropped | _]} = Enum.split(history, max_len)
+      {kept, dropped}
+    else
+      {history, base_txt}
+    end
+  end
+
+  defp pop_service_txt(%{service: service, base_txt: base_txt, txt_history: [_rejected | rest]}) do
+    effective_txt =
+      case rest do
+        [prev_txt | _] -> prev_txt
+        [] -> base_txt
+      end
+
+    %{
+      service: %{service | txt: effective_txt},
+      base_txt: base_txt,
+      txt_history: rest
+    }
+  end
+
+  defp pop_service_txt(%{txt_history: []} = entry), do: entry
 
   defp service_identity_changed?(%Service{} = old_svc, %Service{} = new_svc) do
     new_svc.name != old_svc.name or
@@ -852,10 +916,16 @@ defmodule Zeroconf.Bonjour do
       interface_index: confirmed_ifi
     }
 
+    service_entry = %{
+      service: service,
+      base_txt: service.txt,
+      txt_history: []
+    }
+
     next_state = %{
       state
       | pending: Map.delete(state.pending, ref),
-        handles: Map.put(state.handles, ref, {:service, service})
+        handles: Map.put(state.handles, ref, {:service, service_entry})
     }
 
     {:ok, [{:pending_reply, ref, {:service_registered, ref, service}}], next_state}

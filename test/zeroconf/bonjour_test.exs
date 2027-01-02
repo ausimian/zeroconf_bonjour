@@ -370,6 +370,166 @@ defmodule Zeroconf.BonjourTest do
       assert_all_layers_clean!(zc, bonjour_server, owner)
     end
 
+    test "rejected TXT update rolls back snapshot for subsequent :service_renamed" do
+      {zc, transport} = start_zeroconf_bonjour()
+      bonjour_server = :sys.get_state(zc).backend_state.server
+      owner = self()
+
+      register_auto_rename = fn name ->
+        task =
+          Task.async(fn ->
+            Zeroconf.register_service(zc,
+              name: name,
+              type: "_http._tcp",
+              port: 4000,
+              txt: [{"ver", "1"}],
+              auto_rename: true,
+              owner: owner
+            )
+          end)
+
+        {:ok, reg_wire} = FakeTransport.peer_recv(transport, 1)
+        {:ok, %Header{op: 5, client_context: ctx}, _} = Frame.decode_frame(reg_wire)
+
+        {:ok, ok_reply} =
+          Frame.encode_reply(
+            {:reg_service_reply,
+             %{
+               flags: Frame.flag_add(),
+               interface_index: 0,
+               error: 0,
+               name: name,
+               regtype: "_http._tcp.",
+               domain: "local."
+             }},
+            ctx
+          )
+
+        :ok = FakeTransport.peer_send(transport, 1, ok_reply)
+        {:ok, ref, %Service{name: ^name, txt: [{"ver", "1"}]}} = Task.await(task, 2_000)
+        {ref, ctx}
+      end
+
+      send_txt_rejection = fn ctx ->
+        {:ok, err_wire} =
+          Frame.encode_reply(
+            {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}},
+            ctx
+          )
+
+        :ok = FakeTransport.peer_send(transport, 1, err_wire)
+      end
+
+      send_rename = fn ctx, new_name ->
+        {:ok, rename_wire} =
+          Frame.encode_reply(
+            {:reg_service_reply,
+             %{
+               flags: Frame.flag_add(),
+               interface_index: 0,
+               error: 0,
+               name: new_name,
+               regtype: "_http._tcp.",
+               domain: "local."
+             }},
+            ctx
+          )
+
+        :ok = FakeTransport.peer_send(transport, 1, rename_wire)
+      end
+
+      # 1. Single rejected TXT update rolls back to base registered TXT (ver=1).
+      {ref1, ctx1} = register_auto_rename.("Rollback1")
+      assert :ok = Zeroconf.update_service_txt(zc, ref1, [{"ver", "bad"}])
+      {:ok, _upd} = FakeTransport.peer_recv(transport, 1)
+
+      send_txt_rejection.(ctx1)
+
+      assert_receive {^ref1, {:error, %Error{reason: :daemon_error, detail: :bad_param}}},
+                     2_000
+
+      send_rename.(ctx1, "Rollback1 (2)")
+
+      assert_receive {^ref1,
+                      {:service_renamed, %Service{name: "Rollback1 (2)", txt: [{"ver", "1"}]}}},
+                     2_000
+
+      assert :ok = Zeroconf.cancel(zc, ref1)
+      {:ok, _cancel1} = FakeTransport.peer_recv(transport, 1)
+
+      # 2. Sequential rejection then newer update preserves the newer update (ver=2).
+      {ref2, ctx2} = register_auto_rename.("Rollback2")
+      assert :ok = Zeroconf.update_service_txt(zc, ref2, [{"ver", "bad"}])
+      {:ok, _upd} = FakeTransport.peer_recv(transport, 1)
+
+      send_txt_rejection.(ctx2)
+
+      assert_receive {^ref2, {:error, %Error{reason: :daemon_error, detail: :bad_param}}},
+                     2_000
+
+      assert :ok = Zeroconf.update_service_txt(zc, ref2, [{"ver", "2"}])
+      {:ok, _upd} = FakeTransport.peer_recv(transport, 1)
+
+      send_rename.(ctx2, "Rollback2 (2)")
+
+      assert_receive {^ref2,
+                      {:service_renamed, %Service{name: "Rollback2 (2)", txt: [{"ver", "2"}]}}},
+                     2_000
+
+      assert :ok = Zeroconf.cancel(zc, ref2)
+      {:ok, _cancel2} = FakeTransport.peer_recv(transport, 1)
+
+      # 3. Prior accepted update (silent) then newer rejected update restores prior accepted TXT (ver=2).
+      {ref3, ctx3} = register_auto_rename.("Rollback3")
+      assert :ok = Zeroconf.update_service_txt(zc, ref3, [{"ver", "2"}])
+      {:ok, _upd} = FakeTransport.peer_recv(transport, 1)
+
+      assert :ok = Zeroconf.update_service_txt(zc, ref3, [{"ver", "bad"}])
+      {:ok, _upd} = FakeTransport.peer_recv(transport, 1)
+
+      send_txt_rejection.(ctx3)
+
+      assert_receive {^ref3, {:error, %Error{reason: :daemon_error, detail: :bad_param}}},
+                     2_000
+
+      send_rename.(ctx3, "Rollback3 (2)")
+
+      assert_receive {^ref3,
+                      {:service_renamed, %Service{name: "Rollback3 (2)", txt: [{"ver", "2"}]}}},
+                     2_000
+
+      assert :ok = Zeroconf.cancel(zc, ref3)
+      {:ok, _cancel3} = FakeTransport.peer_recv(transport, 1)
+
+      # 4. History stays bounded at 64 entries and evicts oldest update into base_txt.
+      {ref4, ctx4} = register_auto_rename.("RollbackBound")
+
+      for i <- 1..65 do
+        assert :ok = Zeroconf.update_service_txt(zc, ref4, [{"ver", Integer.to_string(i)}])
+        {:ok, _upd} = FakeTransport.peer_recv(transport, 1)
+      end
+
+      [{:service, entry4}] = Map.values(:sys.get_state(zc).backend_state.handles)
+      assert length(entry4.txt_history) == 64
+      assert entry4.base_txt == [{"ver", "1"}]
+
+      send_txt_rejection.(ctx4)
+
+      assert_receive {^ref4, {:error, %Error{reason: :daemon_error, detail: :bad_param}}},
+                     2_000
+
+      send_rename.(ctx4, "RollbackBound (2)")
+
+      assert_receive {^ref4,
+                      {:service_renamed,
+                       %Service{name: "RollbackBound (2)", txt: [{"ver", "64"}]}}},
+                     2_000
+
+      assert :ok = Zeroconf.cancel(zc, ref4)
+      {:ok, _cancel4} = FakeTransport.peer_recv(transport, 1)
+      assert_all_layers_clean!(zc, bonjour_server, owner)
+    end
+
     test "late post-establishment collision retires active service handle and releases owner monitor" do
       {zc, transport} = start_zeroconf_bonjour()
       bonjour_server = :sys.get_state(zc).backend_state.server
@@ -3204,7 +3364,13 @@ defmodule Zeroconf.BonjourTest do
         server_mon: fake_mon,
         handles: %{
           h1 => :browse_services,
-          h2 => {:service, %Service{name: "Svc", type: "_http._tcp", port: 80}}
+          h2 =>
+            {:service,
+             %{
+               service: %Service{name: "Svc", type: "_http._tcp", port: 80},
+               base_txt: [],
+               txt_history: []
+             }}
         },
         pending: %{}
       }
