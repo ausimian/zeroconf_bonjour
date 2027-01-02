@@ -375,14 +375,14 @@ defmodule Zeroconf.BonjourTest do
       bonjour_server = :sys.get_state(zc).backend_state.server
       owner = self()
 
-      register_auto_rename = fn name ->
+      register_auto_rename = fn name, initial_txt ->
         task =
           Task.async(fn ->
             Zeroconf.register_service(zc,
               name: name,
               type: "_http._tcp",
               port: 4000,
-              txt: [{"ver", "1"}],
+              txt: initial_txt,
               auto_rename: true,
               owner: owner
             )
@@ -406,7 +406,7 @@ defmodule Zeroconf.BonjourTest do
           )
 
         :ok = FakeTransport.peer_send(transport, 1, ok_reply)
-        {:ok, ref, %Service{name: ^name, txt: [{"ver", "1"}]}} = Task.await(task, 2_000)
+        {:ok, ref, %Service{name: ^name, txt: ^initial_txt}} = Task.await(task, 2_000)
         {ref, ctx}
       end
 
@@ -439,7 +439,7 @@ defmodule Zeroconf.BonjourTest do
       end
 
       # 1. Single rejected TXT update rolls back to base registered TXT (ver=1).
-      {ref1, ctx1} = register_auto_rename.("Rollback1")
+      {ref1, ctx1} = register_auto_rename.("Rollback1", [{"ver", "1"}])
       assert :ok = Zeroconf.update_service_txt(zc, ref1, [{"ver", "bad"}])
       {:ok, _upd} = FakeTransport.peer_recv(transport, 1)
 
@@ -458,7 +458,7 @@ defmodule Zeroconf.BonjourTest do
       {:ok, _cancel1} = FakeTransport.peer_recv(transport, 1)
 
       # 2. Sequential rejection then newer update preserves the newer update (ver=2).
-      {ref2, ctx2} = register_auto_rename.("Rollback2")
+      {ref2, ctx2} = register_auto_rename.("Rollback2", [{"ver", "1"}])
       assert :ok = Zeroconf.update_service_txt(zc, ref2, [{"ver", "bad"}])
       {:ok, _upd} = FakeTransport.peer_recv(transport, 1)
 
@@ -480,7 +480,7 @@ defmodule Zeroconf.BonjourTest do
       {:ok, _cancel2} = FakeTransport.peer_recv(transport, 1)
 
       # 3. Prior accepted update (silent) then newer rejected update restores prior accepted TXT (ver=2).
-      {ref3, ctx3} = register_auto_rename.("Rollback3")
+      {ref3, ctx3} = register_auto_rename.("Rollback3", [{"ver", "1"}])
       assert :ok = Zeroconf.update_service_txt(zc, ref3, [{"ver", "2"}])
       {:ok, _upd} = FakeTransport.peer_recv(transport, 1)
 
@@ -501,8 +501,8 @@ defmodule Zeroconf.BonjourTest do
       assert :ok = Zeroconf.cancel(zc, ref3)
       {:ok, _cancel3} = FakeTransport.peer_recv(transport, 1)
 
-      # 4. History stays bounded at 64 entries and evicts oldest update into base_txt.
-      {ref4, ctx4} = register_auto_rename.("RollbackBound")
+      # 4. History stays bounded at 64 entries without overwriting base_txt; 1 rejection restores ver=64.
+      {ref4, ctx4} = register_auto_rename.("RollbackBound", [{"ver", "0"}])
 
       for i <- 1..65 do
         assert :ok = Zeroconf.update_service_txt(zc, ref4, [{"ver", Integer.to_string(i)}])
@@ -511,7 +511,8 @@ defmodule Zeroconf.BonjourTest do
 
       [{:service, entry4}] = Map.values(:sys.get_state(zc).backend_state.handles)
       assert length(entry4.txt_history) == 64
-      assert entry4.base_txt == [{"ver", "1"}]
+      assert entry4.overflow_count == 1
+      assert entry4.base_txt == [{"ver", "0"}]
 
       send_txt_rejection.(ctx4)
 
@@ -527,6 +528,40 @@ defmodule Zeroconf.BonjourTest do
 
       assert :ok = Zeroconf.cancel(zc, ref4)
       {:ok, _cancel4} = FakeTransport.peer_recv(transport, 1)
+
+      # 5. If 65 updates all fail after overflow, base_txt (ver=0) is restored rather than an evicted update.
+      {ref5, ctx5} = register_auto_rename.("RollbackAll65", [{"ver", "0"}])
+
+      for i <- 1..65 do
+        assert :ok = Zeroconf.update_service_txt(zc, ref5, [{"ver", "bad-#{i}"}])
+        {:ok, _upd} = FakeTransport.peer_recv(transport, 1)
+      end
+
+      [{:service, entry5_before}] = Map.values(:sys.get_state(zc).backend_state.handles)
+      assert length(entry5_before.txt_history) == 64
+      assert entry5_before.overflow_count == 1
+      assert entry5_before.base_txt == [{"ver", "0"}]
+
+      for _ <- 1..65 do
+        send_txt_rejection.(ctx5)
+
+        assert_receive {^ref5, {:error, %Error{reason: :daemon_error, detail: :bad_param}}},
+                       2_000
+      end
+
+      [{:service, entry5_after}] = Map.values(:sys.get_state(zc).backend_state.handles)
+      assert entry5_after.txt_history == []
+      assert entry5_after.overflow_count == 0
+      assert entry5_after.base_txt == [{"ver", "0"}]
+
+      send_rename.(ctx5, "RollbackAll65 (2)")
+
+      assert_receive {^ref5,
+                      {:service_renamed, %Service{name: "RollbackAll65 (2)", txt: [{"ver", "0"}]}}},
+                     2_000
+
+      assert :ok = Zeroconf.cancel(zc, ref5)
+      {:ok, _cancel5} = FakeTransport.peer_recv(transport, 1)
       assert_all_layers_clean!(zc, bonjour_server, owner)
     end
 
@@ -3369,7 +3404,8 @@ defmodule Zeroconf.BonjourTest do
              %{
                service: %Service{name: "Svc", type: "_http._tcp", port: 80},
                base_txt: [],
-               txt_history: []
+               txt_history: [],
+               overflow_count: 0
              }}
         },
         pending: %{}
