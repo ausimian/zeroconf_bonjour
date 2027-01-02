@@ -527,7 +527,7 @@ defmodule Zeroconf.BonjourTest do
   end
 
   describe "browsing & watching" do
-    test "browse_services delivers added, removed, and :all_for_now events" do
+    test "browse_services delivers added and removed events without batch markers" do
       {zc, transport} = start_zeroconf_bonjour()
 
       assert {:ok, ref} =
@@ -538,7 +538,7 @@ defmodule Zeroconf.BonjourTest do
       assert req.regtype == "_http._tcp"
       assert req.domain == "local"
 
-      # First reply has MoreComing set -> no :all_for_now yet.
+      # First reply has MoreComing set; second clears MoreComing.
       {:ok, add1} =
         Frame.encode_reply(
           {:browse_reply,
@@ -553,7 +553,6 @@ defmodule Zeroconf.BonjourTest do
           ctx
         )
 
-      # Second reply clears MoreComing -> emits :all_for_now afterwards.
       {:ok, rem1} =
         Frame.encode_reply(
           {:browse_reply,
@@ -588,7 +587,8 @@ defmodule Zeroconf.BonjourTest do
                          interface_index: 4
                        }}}
 
-      assert_receive {^ref, :all_for_now}
+      refute_receive {^ref, :all_for_now}, 30
+      refute_receive {^ref, :done}, 0
     end
 
     test "browse_service_types uses _services._dns-sd._udp and parses both macOS reply shapes" do
@@ -633,7 +633,7 @@ defmodule Zeroconf.BonjourTest do
 
       assert_receive {^ref, {:service_type_added, "_http._tcp", "local", 4}}
       assert_receive {^ref, {:service_type_removed, "_ssh._tcp", "local", 4}}
-      assert_receive {^ref, :all_for_now}
+      refute_receive {^ref, :all_for_now}, 30
     end
 
     test "browse_domains uses enumeration flags and translates domain events" do
@@ -653,7 +653,7 @@ defmodule Zeroconf.BonjourTest do
 
       :ok = FakeTransport.peer_send(transport, 1, dom)
       assert_receive {^ref, {:domain_added, "local", 0}}
-      assert_receive {^ref, :all_for_now}
+      refute_receive {^ref, :all_for_now}, 30
     end
 
     test "delivers interleaved {ref, event} messages for concurrent subscriptions in one process" do
@@ -716,7 +716,7 @@ defmodule Zeroconf.BonjourTest do
       :ok = FakeTransport.peer_send(transport, 1, http1 <> ssh1 <> http2)
 
       events =
-        for _ <- 1..5 do
+        for _ <- 1..3 do
           receive do
             {ref, event} when ref in [ref1, ref2] -> {ref, event}
           after
@@ -727,10 +727,11 @@ defmodule Zeroconf.BonjourTest do
       assert [
                {^ref1, {:service_added, %Instance{name: "Web1", type: "_http._tcp"}}},
                {^ref2, {:service_added, %Instance{name: "Shell1", type: "_ssh._tcp"}}},
-               {^ref2, :all_for_now},
-               {^ref1, {:service_added, %Instance{name: "Web2", type: "_http._tcp"}}},
-               {^ref1, :all_for_now}
+               {^ref1, {:service_added, %Instance{name: "Web2", type: "_http._tcp"}}}
              ] = events
+
+      refute_receive {^ref1, _}, 30
+      refute_receive {^ref2, _}, 0
 
       legacy_tag = :zeroconf
       refute_receive {^legacy_tag, _, _}, 30
@@ -773,9 +774,9 @@ defmodule Zeroconf.BonjourTest do
       :ok = FakeTransport.peer_send(transport, 1, http3 <> ssh2)
 
       assert_receive {^ref2, {:service_removed, %Instance{name: "Shell1", type: "_ssh._tcp"}}}
-      assert_receive {^ref2, :all_for_now}
-      refute_receive {^ref1, _}, 30
-      refute_receive {^legacy_tag, _, _}, 30
+      refute_receive {^ref2, _}, 30
+      refute_receive {^ref1, _}, 0
+      refute_receive {^legacy_tag, _, _}, 0
 
       assert :ok = Zeroconf.cancel(zc, ref2)
       {:ok, cancel2} = FakeTransport.peer_recv(transport, 1)
@@ -1997,8 +1998,7 @@ defmodule Zeroconf.BonjourTest do
                        }}},
                      2_000
 
-      assert_receive {^watch_ref, :all_for_now}, 2_000
-      refute_received {^watch_ref, _}
+      refute_receive {^watch_ref, _}, 30
       assert :ok = Zeroconf.cancel(zc, watch_ref)
     end
   end
@@ -2063,8 +2063,6 @@ defmodule Zeroconf.BonjourTest do
       :ok = FakeTransport.peer_send(transport, 1, ssh_reply)
 
       assert_receive {^ref_c, {:service_added, %Instance{name: "Box", type: "_ssh._tcp"}}}
-
-      assert_receive {^ref_c, :all_for_now}
 
       assert :ok = Zeroconf.cancel(zc, ref_c)
       {:ok, cancel_c} = FakeTransport.peer_recv(transport, 1)
@@ -2926,8 +2924,6 @@ defmodule Zeroconf.BonjourTest do
                       {^ref_ok, {:service_added, %Instance{name: "StillAlive"}}}},
                      2_000
 
-      assert_receive {:forwarded, :shared, {^ref_ok, :all_for_now}}, 2_000
-
       # Killing the shared owner still triggers automatic cancellation of ref_ok via the retained monitor.
       Process.exit(owner, :kill)
       {:ok, cancel_ok} = FakeTransport.peer_recv(transport, 1)
@@ -3322,15 +3318,15 @@ defmodule Zeroconf.BonjourTest do
                Frame.decode_frame(rec_cancel)
     end
 
-    test "browse_services stream continues past :all_for_now, cancels on Enum.take/2, and supports re-enumeration" do
+    test "browse_services stream continues across batch boundaries without :all_for_now, cancels on Enum.take/2, and supports re-enumeration" do
       {zc, transport} = start_zeroconf_bonjour()
       bonjour_server = :sys.get_state(zc).backend_state.server
 
       stream = Zeroconf.browse_services(zc, "_http._tcp", domain: "local")
       assert {:error, :timeout} = FakeTransport.peer_recv(transport, 1, 30)
 
-      # First enumeration: take 3 payloads across :all_for_now.
-      t1 = Task.async(fn -> Enum.take(stream, 3) end)
+      # First enumeration: take 2 payloads across a MoreComing=0 batch boundary.
+      t1 = Task.async(fn -> Enum.take(stream, 2) end)
       {:ok, wire1} = FakeTransport.peer_recv(transport, 1)
       {:ok, %Header{op: 6, client_context: ctx1}, {:browse, _}} = Frame.decode_frame(wire1)
 
@@ -3366,7 +3362,6 @@ defmodule Zeroconf.BonjourTest do
 
       assert [
                {:service_added, %Instance{name: "First", type: "_http._tcp", domain: "local"}},
-               :all_for_now,
                {:service_added, %Instance{name: "Second", type: "_http._tcp", domain: "local"}}
              ] = Task.await(t1, 2_000)
 
@@ -3530,8 +3525,8 @@ defmodule Zeroconf.BonjourTest do
                       {^ref, {:service_added, %Instance{name: "ToRecipient"}}}},
                      2_000
 
-      assert_receive {:forwarded, :recipient, {^ref, :all_for_now}}, 2_000
-      refute_receive {^ref, _}, 30
+      refute_receive {:forwarded, :recipient, {^ref, _}}, 30
+      refute_receive {^ref, _}, 0
 
       Process.exit(recipient, :kill)
       {:ok, cancel_wire} = FakeTransport.peer_recv(transport, 1)
@@ -3567,11 +3562,10 @@ defmodule Zeroconf.BonjourTest do
                       {:service_added, %Instance{name: "FromGenServer"}}},
                      2_000
 
-      assert_receive {:collector_event, ^gs_ref, :all_for_now}, 2_000
+      refute_receive {:collector_event, ^gs_ref, _}, 30
 
       assert [
-               {:service_added, %Instance{name: "FromGenServer", type: "_ssh._tcp"}},
-               :all_for_now
+               {:service_added, %Instance{name: "FromGenServer", type: "_ssh._tcp"}}
              ] = BrowseCollector.events(collector)
 
       :ok = GenServer.stop(collector)
@@ -3656,6 +3650,719 @@ defmodule Zeroconf.BonjourTest do
                Frame.decode_frame(reg_cancel)
 
       assert_all_layers_clean!(zc, bonjour_server, pub_owner)
+    end
+  end
+
+  describe "bounded continuous discovery timeouts and batch-marker removal (C21)" do
+    test "supports timeout: 0, finite timeout, and timeout: :infinity across continuous discovery streams" do
+      {zc, transport} = start_zeroconf_bonjour()
+      bonjour_server = :sys.get_state(zc).backend_state.server
+
+      # 1. timeout: 0 yields [] immediately without sending any wire frames.
+      zero_streams = [
+        Zeroconf.browse_services(zc, "_http._tcp", domain: "local", timeout: 0),
+        Zeroconf.browse_service_types(zc, domain: "local", timeout: 0),
+        Zeroconf.browse_domains(zc, type: :browse, timeout: 0),
+        Zeroconf.watch_record(zc, "box.local", :txt, timeout: 0)
+      ]
+
+      for stream <- zero_streams do
+        assert [] == Enum.to_list(stream)
+      end
+
+      assert {:error, :timeout} = FakeTransport.peer_recv(transport, 1, 30)
+      assert :sys.get_state(zc).backend_state.handles == %{}
+      assert :sys.get_state(bonjour_server).mux.operations == %{}
+
+      # 2. Finite timeout delivers pre-expiry events, ends normally without sentinel, and cancels wire op.
+      finite_cases = [
+        {
+          fn -> Zeroconf.browse_services(zc, "_http._tcp", domain: "local", timeout: 80) end,
+          6,
+          fn ctx ->
+            Frame.encode_reply(
+              {:browse_reply,
+               %{
+                 flags: Frame.flag_add(),
+                 interface_index: 4,
+                 error: 0,
+                 name: "BoundedWeb",
+                 regtype: "_http._tcp.",
+                 domain: "local."
+               }},
+              ctx
+            )
+          end,
+          {:service_added,
+           %Instance{
+             name: "BoundedWeb",
+             type: "_http._tcp",
+             domain: "local",
+             interface_index: 4
+           }}
+        },
+        {
+          fn -> Zeroconf.browse_service_types(zc, domain: "local", timeout: 80) end,
+          6,
+          fn ctx ->
+            Frame.encode_reply(
+              {:browse_reply,
+               %{
+                 flags: Frame.flag_add(),
+                 interface_index: 4,
+                 error: 0,
+                 name: "_http",
+                 regtype: "_tcp.local.",
+                 domain: "."
+               }},
+              ctx
+            )
+          end,
+          {:service_type_added, "_http._tcp", "local", 4}
+        },
+        {
+          fn -> Zeroconf.browse_domains(zc, type: :browse, timeout: 80) end,
+          4,
+          fn ctx ->
+            Frame.encode_reply(
+              {:enumeration_reply,
+               %{flags: Frame.flag_add(), interface_index: 0, error: 0, domain: "local."}},
+              ctx
+            )
+          end,
+          {:domain_added, "local", 0}
+        },
+        {
+          fn -> Zeroconf.watch_record(zc, "box.local", :txt, timeout: 80) end,
+          8,
+          fn ctx ->
+            Frame.encode_reply(
+              {:query_reply,
+               %{
+                 flags: Frame.flag_add(),
+                 interface_index: 4,
+                 error: 0,
+                 name: "box.local.",
+                 rr_type: 16,
+                 rr_class: 1,
+                 rdata: <<3, "k=v">>,
+                 ttl: 120
+               }},
+              ctx
+            )
+          end,
+          {:record_added,
+           %Record{
+             name: "box.local",
+             type: :txt,
+             class: :in,
+             rdata: <<3, "k=v">>,
+             ttl: 120,
+             interface_index: 4
+           }}
+        }
+      ]
+
+      for {stream_fun, expected_op, reply_builder, expected_event} <- finite_cases do
+        task = Task.async(fn -> Enum.to_list(stream_fun.()) end)
+
+        {:ok, open_wire} = FakeTransport.peer_recv(transport, 1)
+        {:ok, %Header{op: ^expected_op, client_context: ctx}, _} = Frame.decode_frame(open_wire)
+
+        {:ok, reply_wire} = reply_builder.(ctx)
+        :ok = FakeTransport.peer_send(transport, 1, reply_wire)
+
+        assert [^expected_event] = Task.await(task, 2_000)
+
+        {:ok, cancel_wire} = FakeTransport.peer_recv(transport, 1)
+
+        assert {:ok, %Header{op: 63, client_context: ^ctx}, :cancel} =
+                 Frame.decode_frame(cancel_wire)
+
+        assert :sys.get_state(zc).backend_state.handles == %{}
+        assert :sys.get_state(bonjour_server).mux.operations == %{}
+      end
+
+      # 3. timeout: :infinity stays open past a quiet window until consumer halts.
+      inf_task =
+        Task.async(fn ->
+          zc
+          |> Zeroconf.browse_services("_http._tcp", domain: "local", timeout: :infinity)
+          |> Enum.take(1)
+        end)
+
+      {:ok, inf_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: inf_ctx}, {:browse, _}} = Frame.decode_frame(inf_wire)
+
+      Process.sleep(60)
+      assert {:error, :timeout} = FakeTransport.peer_recv(transport, 1, 20)
+
+      {:ok, late_reply} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "InfiniteWeb",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          inf_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, late_reply)
+      assert [{:service_added, %Instance{name: "InfiniteWeb"}}] = Task.await(inf_task, 2_000)
+
+      {:ok, inf_cancel} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^inf_ctx}, :cancel} =
+               Frame.decode_frame(inf_cancel)
+
+      assert :sys.get_state(zc).backend_state.handles == %{}
+      assert :sys.get_state(bonjour_server).mux.operations == %{}
+    end
+
+    test "supports timeout: 0, finite timeout, and timeout: :infinity in into: pid mode across all discovery functions" do
+      {zc, transport} = start_zeroconf_bonjour()
+      bonjour_server = :sys.get_state(zc).backend_state.server
+
+      # 1. timeout: 0 fails immediately with :timeout and sends no wire frames.
+      assert {:error, %Error{reason: :timeout, detail: :browse_services}} =
+               Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: 0)
+
+      assert {:error, %Error{reason: :timeout, detail: :browse_service_types}} =
+               Zeroconf.browse_service_types(zc, into: self(), timeout: 0)
+
+      assert {:error, %Error{reason: :timeout, detail: :browse_domains}} =
+               Zeroconf.browse_domains(zc, into: self(), timeout: 0)
+
+      assert {:error, %Error{reason: :timeout, detail: :watch_record}} =
+               Zeroconf.watch_record(zc, "box.local", :txt, into: self(), timeout: 0)
+
+      assert {:error, :timeout} = FakeTransport.peer_recv(transport, 1, 30)
+      assert_all_layers_clean!(zc, bonjour_server, self())
+
+      # 2. Finite timeout delivers pre-expiry events, then emits one {ref, :timeout} and cancels wire op.
+      into_cases = [
+        {
+          fn -> Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: 80) end,
+          6,
+          fn ctx ->
+            Frame.encode_reply(
+              {:browse_reply,
+               %{
+                 flags: Frame.flag_add(),
+                 interface_index: 4,
+                 error: 0,
+                 name: "MsgWeb",
+                 regtype: "_http._tcp.",
+                 domain: "local."
+               }},
+              ctx
+            )
+          end,
+          {:service_added,
+           %Instance{name: "MsgWeb", type: "_http._tcp", domain: "local", interface_index: 4}}
+        },
+        {
+          fn -> Zeroconf.browse_service_types(zc, into: self(), timeout: 80) end,
+          6,
+          fn ctx ->
+            Frame.encode_reply(
+              {:browse_reply,
+               %{
+                 flags: Frame.flag_add(),
+                 interface_index: 4,
+                 error: 0,
+                 name: "_ssh",
+                 regtype: "_tcp.local.",
+                 domain: "."
+               }},
+              ctx
+            )
+          end,
+          {:service_type_added, "_ssh._tcp", "local", 4}
+        },
+        {
+          fn -> Zeroconf.browse_domains(zc, into: self(), timeout: 80) end,
+          4,
+          fn ctx ->
+            Frame.encode_reply(
+              {:enumeration_reply,
+               %{flags: Frame.flag_add(), interface_index: 0, error: 0, domain: "local."}},
+              ctx
+            )
+          end,
+          {:domain_added, "local", 0}
+        },
+        {
+          fn -> Zeroconf.watch_record(zc, "box.local", :txt, into: self(), timeout: 80) end,
+          8,
+          fn ctx ->
+            Frame.encode_reply(
+              {:query_reply,
+               %{
+                 flags: Frame.flag_add(),
+                 interface_index: 4,
+                 error: 0,
+                 name: "box.local.",
+                 rr_type: 16,
+                 rr_class: 1,
+                 rdata: <<3, "a=1">>,
+                 ttl: 120
+               }},
+              ctx
+            )
+          end,
+          {:record_added,
+           %Record{
+             name: "box.local",
+             type: :txt,
+             class: :in,
+             rdata: <<3, "a=1">>,
+             ttl: 120,
+             interface_index: 4
+           }}
+        }
+      ]
+
+      for {open_fun, expected_op, reply_builder, expected_event} <- into_cases do
+        assert {:ok, ref} = open_fun.()
+        {:ok, open_wire} = FakeTransport.peer_recv(transport, 1)
+        {:ok, %Header{op: ^expected_op, client_context: ctx}, _} = Frame.decode_frame(open_wire)
+
+        {:ok, reply_wire} = reply_builder.(ctx)
+        :ok = FakeTransport.peer_send(transport, 1, reply_wire)
+
+        assert_receive {^ref, ^expected_event}, 2_000
+        assert_receive {^ref, :timeout}, 2_000
+
+        {:ok, cancel_wire} = FakeTransport.peer_recv(transport, 1)
+
+        assert {:ok, %Header{op: 63, client_context: ^ctx}, :cancel} =
+                 Frame.decode_frame(cancel_wire)
+
+        assert {:error, :not_found} = Zeroconf.cancel(zc, ref)
+        refute_receive {^ref, _}, 40
+        assert_all_layers_clean!(zc, bonjour_server, self())
+      end
+
+      # 3. timeout: :infinity does not expire on its own and remains active until cancel/2.
+      assert {:ok, inf_ref} =
+               Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: :infinity)
+
+      {:ok, inf_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: inf_ctx}, {:browse, _}} = Frame.decode_frame(inf_wire)
+
+      refute_receive {^inf_ref, :timeout}, 60
+      assert :ok = Zeroconf.cancel(zc, inf_ref)
+
+      {:ok, inf_cancel} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^inf_ctx}, :cancel} =
+               Frame.decode_frame(inf_cancel)
+
+      assert_all_layers_clean!(zc, bonjour_server, self())
+    end
+
+    test "multi-batch replies omit :all_for_now and :done on continuous discovery while preserving internal markers for finite queries" do
+      {zc, transport} = start_zeroconf_bonjour()
+
+      # 1. Multi-batch browse_services in stream mode (MoreComing clear between batches).
+      browse_task =
+        Task.async(fn ->
+          zc
+          |> Zeroconf.browse_services("_http._tcp", domain: "local", timeout: 120)
+          |> Enum.to_list()
+        end)
+
+      {:ok, browse_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: b_ctx}, _} = Frame.decode_frame(browse_wire)
+
+      {:ok, b1} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: Bitwise.bor(Frame.flag_add(), Frame.flag_more_coming()),
+             interface_index: 4,
+             error: 0,
+             name: "Batch1A",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          b_ctx
+        )
+
+      {:ok, b2} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "Batch1B",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          b_ctx
+        )
+
+      {:ok, b3} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "Batch2A",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          b_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, b1 <> b2)
+      Process.sleep(20)
+      :ok = FakeTransport.peer_send(transport, 1, b3)
+
+      browse_events = Task.await(browse_task, 2_000)
+
+      assert [
+               {:service_added, %Instance{name: "Batch1A"}},
+               {:service_added, %Instance{name: "Batch1B"}},
+               {:service_added, %Instance{name: "Batch2A"}}
+             ] = browse_events
+
+      refute :all_for_now in browse_events
+      refute :done in browse_events
+      {:ok, _cancel} = FakeTransport.peer_recv(transport, 1)
+
+      # 2. Multi-batch watch_record in into: pid mode: backend still emits :all_for_now internally,
+      #    but public continuous watch_record suppresses it and keeps delivering later batches.
+      assert {:ok, w_ref} = Zeroconf.watch_record(zc, "multi.local", :txt, into: self())
+      {:ok, w_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 8, client_context: w_ctx}, _} = Frame.decode_frame(w_wire)
+
+      {:ok, q1} =
+        Frame.encode_reply(
+          {:query_reply,
+           %{
+             flags: Bitwise.bor(Frame.flag_add(), Frame.flag_more_coming()),
+             interface_index: 4,
+             error: 0,
+             name: "multi.local.",
+             rr_type: 16,
+             rr_class: 1,
+             rdata: <<3, "v=1">>,
+             ttl: 120
+           }},
+          w_ctx
+        )
+
+      {:ok, q2} =
+        Frame.encode_reply(
+          {:query_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "multi.local.",
+             rr_type: 16,
+             rr_class: 1,
+             rdata: <<3, "v=2">>,
+             ttl: 120
+           }},
+          w_ctx
+        )
+
+      {:ok, q3} =
+        Frame.encode_reply(
+          {:query_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "multi.local.",
+             rr_type: 16,
+             rr_class: 1,
+             rdata: <<3, "v=3">>,
+             ttl: 120
+           }},
+          w_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, q1 <> q2)
+      assert_receive {^w_ref, {:record_added, %Record{rdata: <<3, "v=1">>}}}, 2_000
+      assert_receive {^w_ref, {:record_added, %Record{rdata: <<3, "v=2">>}}}, 2_000
+      refute_receive {^w_ref, :all_for_now}, 30
+      refute_receive {^w_ref, :done}, 0
+
+      :ok = FakeTransport.peer_send(transport, 1, q3)
+      assert_receive {^w_ref, {:record_added, %Record{rdata: <<3, "v=3">>}}}, 2_000
+      refute_receive {^w_ref, _}, 30
+
+      assert :ok = Zeroconf.cancel(zc, w_ref)
+      {:ok, _w_cancel} = FakeTransport.peer_recv(transport, 1)
+
+      # 3. Internal backend :all_for_now emission remains intact for :watch_record and :watch_host.
+      fake_handle = make_ref()
+      watch_rec_state = %Zeroconf.Bonjour{handles: %{fake_handle => :watch_record}}
+
+      {:ok, rec_events, _} =
+        Zeroconf.Bonjour.handle_info(
+          {:bonjour, fake_handle,
+           {:query_reply,
+            %{
+              flags: Frame.flag_add(),
+              interface_index: 4,
+              error: 0,
+              name: "finite.local.",
+              rr_type: 16,
+              rr_class: 1,
+              rdata: <<3, "a=1">>,
+              ttl: 120
+            }}},
+          watch_rec_state
+        )
+
+      assert [
+               {:event, ^fake_handle, {:record_added, %Record{}}},
+               {:event, ^fake_handle, :all_for_now}
+             ] =
+               rec_events
+
+      watch_host_state = %Zeroconf.Bonjour{handles: %{fake_handle => {:watch_host, :any}}}
+
+      {:ok, host_events, _} =
+        Zeroconf.Bonjour.handle_info(
+          {:bonjour, fake_handle,
+           {:addrinfo,
+            %{
+              flags: Frame.flag_add(),
+              interface_index: 4,
+              error: 0,
+              hostname: "host.local.",
+              address: {192, 168, 1, 10},
+              ttl: 120
+            }}},
+          watch_host_state
+        )
+
+      assert [
+               {:event, ^fake_handle, {:address_added, {192, 168, 1, 10}, 4}},
+               {:event, ^fake_handle, :all_for_now}
+             ] = host_events
+    end
+
+    test "slow or paused stream consumer releases Bonjour wire watch promptly on finite deadline expiry" do
+      {zc, transport} = start_zeroconf_bonjour()
+      bonjour_server = :sys.get_state(zc).backend_state.server
+      parent = self()
+
+      task =
+        Task.async(fn ->
+          zc
+          |> Zeroconf.browse_services("_http._tcp", domain: "local", timeout: 100)
+          |> Stream.each(fn event ->
+            send(parent, {:consumed, event})
+            # Stay paused well past the 100 ms deadline before pulling again.
+            receive do
+              :resume_consumer -> :ok
+            end
+          end)
+          |> Enum.to_list()
+        end)
+
+      {:ok, open_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: ctx}, {:browse, _}} = Frame.decode_frame(open_wire)
+
+      {:ok, r1} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "EarlyService",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, r1)
+      assert_receive {:consumed, {:service_added, %Instance{name: "EarlyService"}}}, 2_000
+
+      # While the consumer is still paused, the wire watch cancels promptly at the 100 ms deadline.
+      {:ok, cancel_wire} = FakeTransport.peer_recv(transport, 1, 400)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx}, :cancel} =
+               Frame.decode_frame(cancel_wire)
+
+      assert :sys.get_state(zc).backend_state.handles == %{}
+      assert :sys.get_state(bonjour_server).mux.operations == %{}
+
+      send(task.pid, :resume_consumer)
+      assert [{:service_added, %Instance{name: "EarlyService"}}] = Task.await(task, 2_000)
+    end
+
+    test "open_watch propagates finite setup deadline to Bonjour.Server when backend server is stalled" do
+      {zc, transport} = start_zeroconf_bonjour()
+      bonjour_server = :sys.get_state(zc).backend_state.server
+
+      :sys.suspend(bonjour_server)
+
+      try do
+        t0 = System.monotonic_time(:millisecond)
+
+        assert {:error, %Error{reason: :timeout, detail: :browse_services}} =
+                 Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: 80)
+
+        elapsed_into = System.monotonic_time(:millisecond) - t0
+        assert elapsed_into < 500
+
+        t1 = System.monotonic_time(:millisecond)
+
+        assert [] ==
+                 zc
+                 |> Zeroconf.watch_record("stalled.local", :txt, timeout: 80)
+                 |> Enum.to_list()
+
+        elapsed_stream = System.monotonic_time(:millisecond) - t1
+        assert elapsed_stream < 500
+      after
+        :sys.resume(bonjour_server)
+      end
+
+      # Drain any open+cancel pairs flushed after resume and verify no watch leaks.
+      drain_peer_frames(transport)
+      assert :sys.get_state(zc).backend_state.handles == %{}
+      assert :sys.get_state(bonjour_server).mux.operations == %{}
+      assert :sys.get_state(bonjour_server).watchers == %{}
+    end
+
+    test "explicit cancel, owner death, and terminal error prevent any later {ref, :timeout}" do
+      {zc, transport} = start_zeroconf_bonjour()
+      bonjour_server = :sys.get_state(zc).backend_state.server
+      parent = self()
+
+      # 1. Explicit cancel/2 suppresses timer.
+      assert {:ok, cancel_ref} =
+               Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: 80)
+
+      {:ok, wire1} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: ctx1}, _} = Frame.decode_frame(wire1)
+
+      assert :ok = Zeroconf.cancel(zc, cancel_ref)
+      {:ok, c1} = FakeTransport.peer_recv(transport, 1)
+      assert {:ok, %Header{op: 63, client_context: ^ctx1}, :cancel} = Frame.decode_frame(c1)
+
+      # 2. Owner death suppresses timer.
+      owner = spawn(fn -> forward_zeroconf_loop(parent, :dying_owner) end)
+
+      assert {:ok, death_ref} =
+               Zeroconf.browse_services(zc, "_ssh._tcp", into: owner, timeout: 80)
+
+      {:ok, wire2} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: ctx2}, _} = Frame.decode_frame(wire2)
+
+      Process.exit(owner, :kill)
+      {:ok, c2} = FakeTransport.peer_recv(transport, 1)
+      assert {:ok, %Header{op: 63, client_context: ^ctx2}, :cancel} = Frame.decode_frame(c2)
+
+      # 3. Terminal daemon error suppresses timer.
+      assert {:ok, err_ref} =
+               Zeroconf.browse_services(zc, "_http._tcp,_sub1,_sub2", into: self(), timeout: 80)
+
+      {:ok, wire3} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: ctx3}, _} = Frame.decode_frame(wire3)
+
+      {:ok, err_wire} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}},
+          ctx3
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, err_wire)
+
+      assert_receive {^err_ref, {:error, %Error{reason: :daemon_error, detail: :bad_param}}},
+                     2_000
+
+      {:ok, c3} = FakeTransport.peer_recv(transport, 1)
+      assert {:ok, %Header{op: 63, client_context: ^ctx3}, :cancel} = Frame.decode_frame(c3)
+
+      # Wait past all three 80 ms deadlines and confirm zero :timeout messages ever arrive.
+      Process.sleep(130)
+      refute_receive {^cancel_ref, :timeout}, 0
+      refute_receive {:forwarded, :dying_owner, {^death_ref, :timeout}}, 0
+      refute_receive {^err_ref, :timeout}, 0
+      assert_all_layers_clean!(zc, bonjour_server, self())
+    end
+
+    test "independent refs with different deadlines in one process expire independently" do
+      {zc, transport} = start_zeroconf_bonjour()
+      bonjour_server = :sys.get_state(zc).backend_state.server
+
+      assert {:ok, ref_short} =
+               Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: 80)
+
+      {:ok, w1} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: ctx_short}, _} = Frame.decode_frame(w1)
+
+      assert {:ok, ref_long} =
+               Zeroconf.browse_services(zc, "_ssh._tcp", into: self(), timeout: 240)
+
+      {:ok, w2} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: ctx_long}, _} = Frame.decode_frame(w2)
+
+      # Earlier deadline fires first and cancels only ctx_short.
+      assert_receive {^ref_short, :timeout}, 2_000
+      {:ok, cancel_short} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx_short}, :cancel} =
+               Frame.decode_frame(cancel_short)
+
+      refute_receive {^ref_long, :timeout}, 0
+      assert owner_monitored?(zc, self())
+
+      # Longer-lived ref still receives events after the shorter ref has expired.
+      {:ok, ssh_reply} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "LongLived",
+             regtype: "_ssh._tcp.",
+             domain: "local."
+           }},
+          ctx_long
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, ssh_reply)
+      assert_receive {^ref_long, {:service_added, %Instance{name: "LongLived"}}}, 2_000
+
+      # Longer deadline then expires cleanly on its own.
+      assert_receive {^ref_long, :timeout}, 2_000
+      {:ok, cancel_long} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx_long}, :cancel} =
+               Frame.decode_frame(cancel_long)
+
+      assert {:error, :not_found} = Zeroconf.cancel(zc, ref_short)
+      assert {:error, :not_found} = Zeroconf.cancel(zc, ref_long)
+      refute_receive {^ref_short, _}, 40
+      refute_receive {^ref_long, _}, 0
+      assert_all_layers_clean!(zc, bonjour_server, self())
+    end
+  end
+
+  defp drain_peer_frames(transport) do
+    case FakeTransport.peer_recv(transport, 1, 30) do
+      {:ok, _frame} -> drain_peer_frames(transport)
+      {:error, :timeout} -> :ok
     end
   end
 

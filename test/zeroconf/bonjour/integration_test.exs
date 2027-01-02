@@ -531,8 +531,7 @@ defmodule Zeroconf.Bonjour.IntegrationTest do
       # Direct Enum.take/2 on a re-enumerated stream also discovers events and cleans up cleanly.
       second_events = Enum.take(stream, 1)
 
-      assert [event] = second_events
-      assert match?({:service_added, %Instance{type: ^svc_type}}, event) or event == :all_for_now
+      assert [{:service_added, %Instance{type: ^svc_type}}] = second_events
 
       assert map_size(:sys.get_state(zc).backend_state.handles) == 1
       assert map_size(:sys.get_state(bonjour_server).mux.operations) == 1
@@ -572,6 +571,98 @@ defmodule Zeroconf.Bonjour.IntegrationTest do
 
       assert :ok = Zeroconf.cancel(zc, browse_ref)
       assert :ok = Zeroconf.cancel(zc, reg_ref)
+    end
+
+    test "bounds live mDNSResponder browse_services with timeout in stream and into: pid modes without batch markers" do
+      zc = start_supervised!({Zeroconf, backend: Zeroconf.Bonjour})
+      bonjour_server = :sys.get_state(zc).backend_state.server
+      token = unique_token()
+      svc_name = "ZCB Timeout #{token}"
+      svc_type = "_zcb#{token}._tcp"
+
+      assert {:ok, reg_ref, %Service{}} =
+               Zeroconf.register_service(zc,
+                 name: svc_name,
+                 type: svc_type,
+                 port: 41_243,
+                 domain: "local"
+               )
+
+      # 1. Zero-timeout lazy stream returns [] without leaking handles.
+      assert [] ==
+               zc
+               |> Zeroconf.browse_services(svc_type, domain: "local", timeout: 0)
+               |> Enum.to_list()
+
+      assert map_size(:sys.get_state(zc).backend_state.handles) == 1
+      assert map_size(:sys.get_state(bonjour_server).mux.operations) == 1
+
+      # 2. Finite-timeout lazy stream discovers the live service, omits :all_for_now/:done/:timeout,
+      #    and tears down the Bonjour browse handle cleanly on expiry.
+      stream_events =
+        zc
+        |> Zeroconf.browse_services(svc_type, domain: "local", timeout: 600)
+        |> Enum.to_list()
+
+      assert Enum.any?(stream_events, fn
+               {:service_added, %Instance{name: ^svc_name, type: ^svc_type, domain: "local"}} ->
+                 true
+
+               _other ->
+                 false
+             end)
+
+      refute :all_for_now in stream_events
+      refute :done in stream_events
+      refute :timeout in stream_events
+      assert map_size(:sys.get_state(zc).backend_state.handles) == 1
+      assert map_size(:sys.get_state(bonjour_server).mux.operations) == 1
+
+      # 3. Finite-timeout into: pid delivers the live service without batch markers, emits one
+      #    {ref, :timeout}, retires the ref, and tears down the Bonjour wire operation cleanly.
+      assert {:ok, browse_ref} =
+               Zeroconf.browse_services(zc, svc_type,
+                 domain: "local",
+                 into: self(),
+                 timeout: 600
+               )
+
+      into_events = collect_events_until_timeout!(browse_ref, [], @event_timeout)
+
+      assert Enum.any?(into_events, fn
+               {:service_added, %Instance{name: ^svc_name, type: ^svc_type, domain: "local"}} ->
+                 true
+
+               _other ->
+                 false
+             end)
+
+      refute :all_for_now in into_events
+      refute :done in into_events
+      assert {:error, :not_found} = Zeroconf.cancel(zc, browse_ref)
+      refute_receive {^browse_ref, _}, 50
+
+      assert map_size(:sys.get_state(zc).backend_state.handles) == 1
+      assert map_size(:sys.get_state(bonjour_server).mux.operations) == 1
+      assert map_size(:sys.get_state(bonjour_server).watchers) == 1
+
+      assert :ok = Zeroconf.cancel(zc, reg_ref)
+      assert :sys.get_state(zc).backend_state.handles == %{}
+      assert :sys.get_state(bonjour_server).mux.operations == %{}
+      assert :sys.get_state(bonjour_server).watchers == %{}
+    end
+  end
+
+  defp collect_events_until_timeout!(ref, acc, timeout) do
+    receive do
+      {^ref, :timeout} ->
+        Enum.reverse(acc)
+
+      {^ref, event} ->
+        collect_events_until_timeout!(ref, [event | acc], timeout)
+    after
+      timeout ->
+        flunk("Timed out waiting for {#{inspect(ref)}, :timeout}")
     end
   end
 
