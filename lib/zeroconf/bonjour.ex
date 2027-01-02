@@ -577,7 +577,8 @@ defmodule Zeroconf.Bonjour do
 
   @impl Zeroconf.Backend
   def reconfirm_record(%Record{} = record, %__MODULE__{} = state) do
-    with {:ok, rr_type} <- encode_rr_type(record.type),
+    with :ok <- Options.validate_observed_ttl(record.ttl),
+         {:ok, rr_type} <- encode_rr_type(record.type),
          {:ok, rr_class} <- encode_rr_class(record.class),
          params = %{
            flags: 0,
@@ -1119,21 +1120,26 @@ defmodule Zeroconf.Bonjour do
   end
 
   defp translate_event(ref, :watch_record, {:query_reply, reply}) do
-    record = %Record{
-      name: trim_trailing_dot(reply.name),
-      type: decode_rr_type(reply.rr_type),
-      class: decode_rr_class(reply.rr_class),
-      rdata: reply.rdata,
-      ttl: reply.ttl,
-      interface_index: reply.interface_index
-    }
+    with {:ok, rr_type} <- Record.code_to_rr_type(reply.rr_type),
+         {:ok, rr_class} <- Record.code_to_rr_class(reply.rr_class) do
+      record = %Record{
+        name: trim_trailing_dot(reply.name),
+        type: rr_type,
+        class: rr_class,
+        rdata: reply.rdata,
+        ttl: reply.ttl,
+        interface_index: reply.interface_index
+      }
 
-    event =
-      if add_flag?(reply.flags),
-        do: {:record_added, record},
-        else: {:record_removed, record}
+      event =
+        if add_flag?(reply.flags),
+          do: {:record_added, record},
+          else: {:record_removed, record}
 
-    maybe_with_all_for_now(ref, event, reply.flags)
+      maybe_with_all_for_now(ref, event, reply.flags)
+    else
+      :error -> []
+    end
   end
 
   defp translate_event(ref, {:watch_host, family}, {:addrinfo, reply}) do
@@ -1376,24 +1382,10 @@ defmodule Zeroconf.Bonjour do
     end
   end
 
-  defp decode_rr_type(code) do
-    case Record.code_to_rr_type(code) do
-      {:ok, rr_type} -> rr_type
-      :error -> code
-    end
-  end
-
   defp encode_rr_class(rr_class) do
     case Record.rr_class_to_code(rr_class) do
       {:ok, code} -> {:ok, code}
       :error -> {:error, Error.new(:invalid_option, {:class, rr_class})}
-    end
-  end
-
-  defp decode_rr_class(code) do
-    case Record.code_to_rr_class(code) do
-      {:ok, rr_class} -> rr_class
-      :error -> code
     end
   end
 

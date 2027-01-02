@@ -1730,6 +1730,12 @@ defmodule Zeroconf.BonjourTest do
       assert {:error, %Error{reason: :invalid_option, detail: {:class, 0}}, ^state} =
                Zeroconf.Bonjour.reconfirm_record(%{valid_rec | class: 0, ttl: nil}, state)
 
+      for bad_observed_ttl <- [-1, 0x1_0000_0000] do
+        assert {:error, %Error{reason: :invalid_option, detail: {:ttl, ^bad_observed_ttl}},
+                ^state} =
+                 Zeroconf.Bonjour.reconfirm_record(%{valid_rec | ttl: bad_observed_ttl}, state)
+      end
+
       # Zero wire frames sent on the shared connection and zero one-shot reconfirm sockets opened.
       assert {:error, :timeout} = FakeTransport.peer_recv(transport, 1, 30)
       assert length(FakeTransport.connect_opts_history(transport)) == 1
@@ -1775,6 +1781,39 @@ defmodule Zeroconf.BonjourTest do
       assert q.rr_type == 99
       assert q.rr_class == 3
 
+      # Malformed replies with rr_type: 0 or rr_class: 0 are dropped while valid numeric codes pass.
+      {:ok, bad_type_wire} =
+        Frame.encode_reply(
+          {:query_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "custom.local.",
+             rr_type: 0,
+             rr_class: 3,
+             rdata: <<1, 2, 3>>,
+             ttl: 60
+           }},
+          watch_ctx
+        )
+
+      {:ok, bad_class_wire} =
+        Frame.encode_reply(
+          {:query_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "custom.local.",
+             rr_type: 99,
+             rr_class: 0,
+             rdata: <<1, 2, 3>>,
+             ttl: 60
+           }},
+          watch_ctx
+        )
+
       {:ok, goodbye_wire} =
         Frame.encode_reply(
           {:query_reply,
@@ -1791,7 +1830,7 @@ defmodule Zeroconf.BonjourTest do
           watch_ctx
         )
 
-      :ok = FakeTransport.peer_send(transport, 1, goodbye_wire)
+      :ok = FakeTransport.peer_send(transport, 1, bad_type_wire <> bad_class_wire <> goodbye_wire)
 
       assert_receive {:zeroconf, ^watch_ref,
                       {:record_removed,
@@ -1806,6 +1845,7 @@ defmodule Zeroconf.BonjourTest do
                      2_000
 
       assert_receive {:zeroconf, ^watch_ref, :all_for_now}, 2_000
+      refute_received {:zeroconf, ^watch_ref, _}
       assert :ok = Zeroconf.cancel(zc, watch_ref)
     end
   end
