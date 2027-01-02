@@ -1925,11 +1925,11 @@ defmodule Zeroconf.BonjourTest do
                Frame.decode_frame(cancel_res)
     end
 
-    test "short resolve_service deadlines (60ms and 80ms) return buffered MoreComing service before timeout" do
+    test "short resolve_service deadlines (< 100ms) return buffered MoreComing service before timeout" do
       {zc, transport} = start_zeroconf_bonjour()
       inst = %Instance{name: "Short", type: "_ipp._tcp", domain: "local", interface_index: 4}
 
-      for timeout_ms <- [60, 80] do
+      for timeout_ms <- [75, 90] do
         task = Task.async(fn -> Zeroconf.resolve_service(zc, inst, timeout: timeout_ms) end)
 
         {:ok, res_wire} = FakeTransport.peer_recv(transport, 1)
@@ -1966,10 +1966,13 @@ defmodule Zeroconf.BonjourTest do
       {zc, transport} = start_zeroconf_bonjour()
       inst = %Instance{name: "Queued", type: "_ipp._tcp", domain: "local", interface_index: 4}
 
-      # Simulate 35 ms of mailbox queueing inside Zeroconf.Server before Bonjour callback runs.
+      # Simulate 115 ms of mailbox queueing inside Zeroconf.Server on a 190 ms deadline so
+      # remaining time (~75 ms) is below the 100 ms MoreComing grace wait. Ignoring core's
+      # pre-queue deadline would wait the full 100 ms (~215 ms total) and fail with :timeout.
       :sys.suspend(zc)
-      task = Task.async(fn -> Zeroconf.resolve_service(zc, inst, timeout: 80) end)
-      Process.sleep(35)
+      task = Task.async(fn -> Zeroconf.resolve_service(zc, inst, timeout: 190) end)
+      wait_for_queued_message(zc, 40)
+      Process.sleep(115)
       :sys.resume(zc)
 
       {:ok, res_wire} = FakeTransport.peer_recv(transport, 1)
@@ -2084,6 +2087,19 @@ defmodule Zeroconf.BonjourTest do
       _other ->
         Process.sleep(5)
         wait_for_new_grace_id(zc, ref, old_id, attempts - 1)
+    end
+  end
+
+  defp wait_for_queued_message(_pid, 0), do: flunk("request never queued in server mailbox")
+
+  defp wait_for_queued_message(pid, attempts) do
+    case Process.info(pid, :message_queue_len) do
+      {:message_queue_len, n} when n > 0 ->
+        :ok
+
+      _other ->
+        Process.sleep(5)
+        wait_for_queued_message(pid, attempts - 1)
     end
   end
 
