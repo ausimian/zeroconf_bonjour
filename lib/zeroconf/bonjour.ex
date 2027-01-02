@@ -881,9 +881,15 @@ defmodule Zeroconf.Bonjour do
   defp schedule_resolve_grace(ref, %{deadline: deadline} = entry, reply, state) do
     grace_ms = resolve_grace_ms(deadline)
     grace_timer_id = make_ref()
+    grace_msg = {:bonjour_resolve_grace, ref, grace_timer_id}
 
     new_timer =
-      Process.send_after(self(), {:bonjour_resolve_grace, ref, grace_timer_id}, grace_ms)
+      if grace_ms == 0 do
+        Server.sync_notify(state.server, self(), grace_msg)
+        nil
+      else
+        Process.send_after(self(), grace_msg, grace_ms)
+      end
 
     updated_entry = %{
       entry
