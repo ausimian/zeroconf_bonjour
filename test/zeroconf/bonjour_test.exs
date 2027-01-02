@@ -5055,6 +5055,259 @@ defmodule Zeroconf.BonjourTest do
       assert_all_layers_clean!(zc, bonjour_server, self())
     end
 
+    test "isolates subtype-filtered browser from unfiltered and other-subtype siblings in into: pid mode" do
+      {zc, transport} = start_zeroconf_bonjour()
+      bonjour_server = :sys.get_state(zc).backend_state.server
+
+      assert {:ok, admin_ref} =
+               Zeroconf.browse_services(zc, "_zctest._tcp",
+                 subtype: "_admin",
+                 domain: "local",
+                 into: self()
+               )
+
+      {:ok, admin_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 6, client_context: ctx_admin},
+              {:browse, %{regtype: "_zctest._tcp,_admin", domain: "local"}}} =
+               Frame.decode_frame(admin_wire)
+
+      assert {:ok, other_ref} =
+               Zeroconf.browse_services(zc, "_zctest._tcp",
+                 subtype: "_other",
+                 domain: "local",
+                 into: self()
+               )
+
+      {:ok, other_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 6, client_context: ctx_other},
+              {:browse, %{regtype: "_zctest._tcp,_other", domain: "local"}}} =
+               Frame.decode_frame(other_wire)
+
+      assert {:ok, all_ref} =
+               Zeroconf.browse_services(zc, "_zctest._tcp", domain: "local", into: self())
+
+      {:ok, all_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 6, client_context: ctx_all},
+              {:browse, %{regtype: "_zctest._tcp", domain: "local"}}} =
+               Frame.decode_frame(all_wire)
+
+      assert MapSet.size(MapSet.new([ctx_admin, ctx_other, ctx_all])) == 3
+
+      encode_add = fn name, ctx ->
+        {:ok, frame} =
+          Frame.encode_reply(
+            {:browse_reply,
+             %{
+               flags: Frame.flag_add(),
+               interface_index: 4,
+               error: 0,
+               name: name,
+               regtype: "_zctest._tcp.",
+               domain: "local."
+             }},
+            ctx
+          )
+
+        frame
+      end
+
+      payload =
+        encode_add.("Admin Svc", ctx_admin) <>
+          encode_add.("Admin Svc", ctx_all) <>
+          encode_add.("Plain Svc", ctx_all) <>
+          encode_add.("Other Svc", ctx_other) <>
+          encode_add.("Other Svc", ctx_all)
+
+      :ok = FakeTransport.peer_send(transport, 1, payload)
+
+      assert_receive {^admin_ref,
+                      {:service_added,
+                       %Instance{
+                         name: "Admin Svc",
+                         type: "_zctest._tcp",
+                         domain: "local",
+                         interface_index: 4
+                       }}},
+                     2_000
+
+      assert_receive {^other_ref,
+                      {:service_added,
+                       %Instance{
+                         name: "Other Svc",
+                         type: "_zctest._tcp",
+                         domain: "local",
+                         interface_index: 4
+                       }}},
+                     2_000
+
+      assert_receive {^all_ref,
+                      {:service_added,
+                       %Instance{name: "Admin Svc", type: "_zctest._tcp", domain: "local"}}},
+                     2_000
+
+      assert_receive {^all_ref,
+                      {:service_added,
+                       %Instance{name: "Plain Svc", type: "_zctest._tcp", domain: "local"}}},
+                     2_000
+
+      assert_receive {^all_ref,
+                      {:service_added,
+                       %Instance{name: "Other Svc", type: "_zctest._tcp", domain: "local"}}},
+                     2_000
+
+      refute_receive {^admin_ref, _}, 40
+      refute_receive {^other_ref, _}, 0
+      refute_receive {^all_ref, _}, 0
+
+      assert :ok = Zeroconf.cancel(zc, admin_ref)
+      assert :ok = Zeroconf.cancel(zc, other_ref)
+      assert :ok = Zeroconf.cancel(zc, all_ref)
+
+      cancelled_contexts =
+        for _ <- 1..3 do
+          {:ok, cancel_wire} = FakeTransport.peer_recv(transport, 1)
+
+          assert {:ok, %Header{op: 63, client_context: c_ctx}, :cancel} =
+                   Frame.decode_frame(cancel_wire)
+
+          c_ctx
+        end
+
+      assert MapSet.new(cancelled_contexts) == MapSet.new([ctx_admin, ctx_other, ctx_all])
+      assert_all_layers_clean!(zc, bonjour_server, self())
+    end
+
+    test "isolates subtype-filtered browser from unfiltered and other-subtype siblings in lazy stream mode" do
+      {zc, transport} = start_zeroconf_bonjour()
+      bonjour_server = :sys.get_state(zc).backend_state.server
+
+      admin_stream =
+        Zeroconf.browse_services(zc, "_zctest._tcp",
+          subtype: "_admin",
+          domain: "local",
+          timeout: 300
+        )
+
+      other_stream =
+        Zeroconf.browse_services(zc, "_zctest._tcp",
+          subtype: "_other",
+          domain: "local",
+          timeout: 300
+        )
+
+      all_stream = Zeroconf.browse_services(zc, "_zctest._tcp", domain: "local", timeout: 300)
+
+      admin_task = Task.async(fn -> Enum.to_list(admin_stream) end)
+      {:ok, admin_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 6, client_context: ctx_admin},
+              {:browse, %{regtype: "_zctest._tcp,_admin", domain: "local"}}} =
+               Frame.decode_frame(admin_wire)
+
+      other_task = Task.async(fn -> Enum.to_list(other_stream) end)
+      {:ok, other_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 6, client_context: ctx_other},
+              {:browse, %{regtype: "_zctest._tcp,_other", domain: "local"}}} =
+               Frame.decode_frame(other_wire)
+
+      all_task = Task.async(fn -> Enum.to_list(all_stream) end)
+      {:ok, all_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 6, client_context: ctx_all},
+              {:browse, %{regtype: "_zctest._tcp", domain: "local"}}} =
+               Frame.decode_frame(all_wire)
+
+      assert MapSet.size(MapSet.new([ctx_admin, ctx_other, ctx_all])) == 3
+
+      encode_add = fn name, ctx ->
+        {:ok, frame} =
+          Frame.encode_reply(
+            {:browse_reply,
+             %{
+               flags: Frame.flag_add(),
+               interface_index: 4,
+               error: 0,
+               name: name,
+               regtype: "_zctest._tcp.",
+               domain: "local."
+             }},
+            ctx
+          )
+
+        frame
+      end
+
+      payload =
+        encode_add.("Admin Svc", ctx_admin) <>
+          encode_add.("Admin Svc", ctx_all) <>
+          encode_add.("Plain Svc", ctx_all) <>
+          encode_add.("Other Svc", ctx_other) <>
+          encode_add.("Other Svc", ctx_all)
+
+      :ok = FakeTransport.peer_send(transport, 1, payload)
+
+      assert [
+               {:service_added,
+                %Instance{
+                  name: "Admin Svc",
+                  type: "_zctest._tcp",
+                  domain: "local",
+                  interface_index: 4
+                }}
+             ] = Task.await(admin_task, 2_000)
+
+      assert [
+               {:service_added,
+                %Instance{
+                  name: "Other Svc",
+                  type: "_zctest._tcp",
+                  domain: "local",
+                  interface_index: 4
+                }}
+             ] = Task.await(other_task, 2_000)
+
+      assert [
+               {:service_added,
+                %Instance{
+                  name: "Admin Svc",
+                  type: "_zctest._tcp",
+                  domain: "local",
+                  interface_index: 4
+                }},
+               {:service_added,
+                %Instance{
+                  name: "Plain Svc",
+                  type: "_zctest._tcp",
+                  domain: "local",
+                  interface_index: 4
+                }},
+               {:service_added,
+                %Instance{
+                  name: "Other Svc",
+                  type: "_zctest._tcp",
+                  domain: "local",
+                  interface_index: 4
+                }}
+             ] = Task.await(all_task, 2_000)
+
+      cancelled_contexts =
+        for _ <- 1..3 do
+          {:ok, cancel_wire} = FakeTransport.peer_recv(transport, 1)
+
+          assert {:ok, %Header{op: 63, client_context: c_ctx}, :cancel} =
+                   Frame.decode_frame(cancel_wire)
+
+          c_ctx
+        end
+
+      assert MapSet.new(cancelled_contexts) == MapSet.new([ctx_admin, ctx_other, ctx_all])
+      assert_all_layers_clean!(zc, bonjour_server, self())
+    end
+
     test "rejects invalid :subtype, embedded native subtypes in type, and reserved _services._dns-sd._udp before sending any wire frame" do
       {zc, transport} = start_zeroconf_bonjour()
 
