@@ -450,6 +450,45 @@ defmodule Zeroconf.Bonjour.IntegrationTest do
       assert :ok = Zeroconf.cancel(zc, reg_ref2)
       assert :ok = Zeroconf.cancel(zc, browse_ref)
     end
+
+    test "retires handle and releases owner monitor on live mDNSResponder terminal browse error" do
+      zc = start_supervised!({Zeroconf, backend: Zeroconf.Bonjour})
+      bonjour_server = :sys.get_state(zc).backend_state.server
+      parent = self()
+
+      owner =
+        spawn_link(fn ->
+          receive do
+            {:zeroconf, ref, event} -> send(parent, {:owner_event, ref, event})
+          end
+
+          receive do: (:stop -> :ok)
+        end)
+
+      on_exit(fn -> if Process.alive?(owner), do: send(owner, :stop) end)
+
+      # Multiple subtypes in a DNS-SD browse regtype are rejected asynchronously by
+      # mDNSResponder with kDNSServiceErr_BadParam (-65540).
+      assert {:ok, ref} =
+               Zeroconf.browse_services(zc, "_http._tcp,_sub1,_sub2", owner: owner)
+
+      assert_receive {:owner_event, ^ref,
+                      {:error, %Zeroconf.Error{reason: :daemon_error, detail: :bad_param}}},
+                     @event_timeout
+
+      assert {:error, :not_found} = Zeroconf.cancel(zc, ref)
+
+      zc_state = :sys.get_state(zc)
+      srv_state = :sys.get_state(bonjour_server)
+      assert zc_state.registry.refs == %{}
+      assert zc_state.registry.backend_refs == %{}
+      assert zc_state.registry.monitors == %{}
+      assert zc_state.registry.owners == %{}
+      assert zc_state.backend_state.handles == %{}
+      assert srv_state.watchers == %{}
+      assert srv_state.mux.operations == %{}
+      assert Process.info(zc, :monitors) == {:monitors, [{:process, bonjour_server}]}
+    end
   end
 
   defp unique_token do
