@@ -433,19 +433,27 @@ defmodule Zeroconf.Bonjour do
 
   @impl Zeroconf.Backend
   def browse_services(type, opts, %__MODULE__{} = state) do
-    domain = Keyword.get(opts, :domain, "local")
-    interface_index = Keyword.get(opts, :interface_index, 0)
+    with :ok <- validate_keyword(opts, :opts),
+         :ok <- Options.validate_browse_service_type(type),
+         {:ok, subtype} <- validate_optional_browse_subtype(type, opts) do
+      domain = Keyword.get(opts, :domain, "local")
+      interface_index = Keyword.get(opts, :interface_index, 0)
+      subtypes = if is_nil(subtype), do: [], else: [subtype]
 
-    req =
-      {:browse,
-       %{
-         flags: 0,
-         interface_index: interface_index,
-         regtype: trim_trailing_dot(type),
-         domain: domain
-       }}
+      req =
+        {:browse,
+         %{
+           flags: 0,
+           interface_index: interface_index,
+           regtype: build_regtype(type, subtypes),
+           domain: domain
+         }}
 
-    open_watch(req, :browse_services, opts, state)
+      open_watch(req, :browse_services, opts, state)
+    else
+      {:error, %Error{} = err} ->
+        {:error, err, state}
+    end
   end
 
   @impl Zeroconf.Backend
@@ -1229,7 +1237,7 @@ defmodule Zeroconf.Bonjour do
   defp translate_event(ref, :browse_services, {:browse_reply, reply}) do
     instance = %Instance{
       name: reply.name,
-      type: trim_trailing_dot(reply.regtype),
+      type: normalize_browse_regtype(reply.regtype),
       domain: trim_trailing_dot(reply.domain),
       interface_index: reply.interface_index
     }
@@ -1382,6 +1390,24 @@ defmodule Zeroconf.Bonjour do
   # ---------------------------------------------------------------------------
   # DNS / wire conversion helpers
   # ---------------------------------------------------------------------------
+
+  defp validate_optional_browse_subtype(type, opts) do
+    case Keyword.fetch(opts, :subtype) do
+      :error ->
+        {:ok, nil}
+
+      {:ok, subtype} ->
+        with :ok <- Options.validate_subtype(subtype),
+             :ok <- Options.validate_browse_service_subtype_pair(type, subtype: subtype) do
+          {:ok, subtype}
+        end
+    end
+  end
+
+  defp normalize_browse_regtype(regtype) when is_binary(regtype) do
+    [base_type | _] = String.split(regtype, ",", parts: 2)
+    trim_trailing_dot(base_type)
+  end
 
   defp build_regtype(type, []), do: trim_trailing_dot(type)
 
