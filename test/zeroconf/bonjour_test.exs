@@ -530,7 +530,9 @@ defmodule Zeroconf.BonjourTest do
     test "browse_services delivers added, removed, and :all_for_now events" do
       {zc, transport} = start_zeroconf_bonjour()
 
-      assert {:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp", domain: "local")
+      assert {:ok, ref} =
+               Zeroconf.browse_services(zc, "_http._tcp", domain: "local", into: self())
+
       {:ok, wire} = FakeTransport.peer_recv(transport, 1)
       {:ok, %Header{op: 6, client_context: ctx}, {:browse, req}} = Frame.decode_frame(wire)
       assert req.regtype == "_http._tcp"
@@ -592,7 +594,7 @@ defmodule Zeroconf.BonjourTest do
     test "browse_service_types uses _services._dns-sd._udp and parses both macOS reply shapes" do
       {zc, transport} = start_zeroconf_bonjour()
 
-      assert {:ok, ref} = Zeroconf.browse_service_types(zc, domain: "local")
+      assert {:ok, ref} = Zeroconf.browse_service_types(zc, domain: "local", into: self())
       {:ok, wire} = FakeTransport.peer_recv(transport, 1)
       {:ok, %Header{op: 6, client_context: ctx}, {:browse, req}} = Frame.decode_frame(wire)
       assert req.regtype == "_services._dns-sd._udp"
@@ -637,7 +639,7 @@ defmodule Zeroconf.BonjourTest do
     test "browse_domains uses enumeration flags and translates domain events" do
       {zc, transport} = start_zeroconf_bonjour()
 
-      assert {:ok, ref} = Zeroconf.browse_domains(zc, type: :register)
+      assert {:ok, ref} = Zeroconf.browse_domains(zc, type: :register, into: self())
       {:ok, wire} = FakeTransport.peer_recv(transport, 1)
       {:ok, %Header{op: 4, client_context: ctx}, {:enumeration, req}} = Frame.decode_frame(wire)
       assert Bitwise.band(req.flags, Frame.flag_registration_domains()) != 0
@@ -657,11 +659,15 @@ defmodule Zeroconf.BonjourTest do
     test "delivers interleaved {ref, event} messages for concurrent subscriptions in one process" do
       {zc, transport} = start_zeroconf_bonjour()
 
-      assert {:ok, ref1} = Zeroconf.browse_services(zc, "_http._tcp", domain: "local")
+      assert {:ok, ref1} =
+               Zeroconf.browse_services(zc, "_http._tcp", domain: "local", into: self())
+
       {:ok, wire1} = FakeTransport.peer_recv(transport, 1)
       {:ok, %Header{op: 6, client_context: ctx1}, {:browse, _}} = Frame.decode_frame(wire1)
 
-      assert {:ok, ref2} = Zeroconf.browse_services(zc, "_ssh._tcp", domain: "local")
+      assert {:ok, ref2} =
+               Zeroconf.browse_services(zc, "_ssh._tcp", domain: "local", into: self())
+
       {:ok, wire2} = FakeTransport.peer_recv(transport, 1)
       {:ok, %Header{op: 6, client_context: ctx2}, {:browse, _}} = Frame.decode_frame(wire2)
 
@@ -1295,7 +1301,7 @@ defmodule Zeroconf.BonjourTest do
 
       owner =
         spawn(fn ->
-          {:ok, _ref} = Zeroconf.browse_services(zc, "_http._tcp")
+          {:ok, _ref} = Zeroconf.browse_services(zc, "_http._tcp", into: self())
           receive do: (:stop -> :ok)
         end)
 
@@ -1343,7 +1349,9 @@ defmodule Zeroconf.BonjourTest do
       assert is_pid(pid1)
       mon1 = Process.monitor(pid1)
 
-      {:ok, browse_ref} = Zeroconf.browse_services(:bonjour_restart_test, "_http._tcp")
+      {:ok, browse_ref} =
+        Zeroconf.browse_services(:bonjour_restart_test, "_http._tcp", into: self())
+
       {:ok, _browse_wire} = FakeTransport.peer_recv(transport, 1)
 
       # Simulate fatal mDNSResponder disconnect.
@@ -1366,7 +1374,9 @@ defmodule Zeroconf.BonjourTest do
       assert pid2 != pid1
 
       # New incarnation is live and serves new operations.
-      assert {:ok, ref2} = Zeroconf.browse_services(:bonjour_restart_test, "_ssh._tcp")
+      assert {:ok, ref2} =
+               Zeroconf.browse_services(:bonjour_restart_test, "_ssh._tcp", into: self())
+
       assert {:ok, _wire2} = FakeTransport.peer_recv(transport, 2)
       assert :ok = Zeroconf.cancel(:bonjour_restart_test, ref2)
 
@@ -1576,7 +1586,7 @@ defmodule Zeroconf.BonjourTest do
       {:ok, _cancel_res} = FakeTransport.peer_recv(transport, 1)
 
       # browse_domains preserves escaped trailing dots (`foo\..` -> `foo\.`, `foo\.` -> `foo\.`, `foo\\.` -> `foo\\`)
-      {:ok, dom_ref} = Zeroconf.browse_domains(zc)
+      {:ok, dom_ref} = Zeroconf.browse_domains(zc, into: self())
       {:ok, dom_wire} = FakeTransport.peer_recv(transport, 1)
       {:ok, %Header{op: 4, client_context: dom_ctx}, _} = Frame.decode_frame(dom_wire)
 
@@ -1735,11 +1745,23 @@ defmodule Zeroconf.BonjourTest do
                  subtype: "_admin"
                )
 
+      assert_raise Error, fn ->
+        Zeroconf.browse_services(zc, "_http._tcp", ownr: self())
+      end
+
       assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :ownr}}} =
-               Zeroconf.browse_services(zc, "_http._tcp", ownr: self())
+               Zeroconf.browse_services(zc, "_http._tcp", ownr: self(), into: self())
+
+      assert_raise Error, fn ->
+        Zeroconf.browse_services(zc, "_http._tcp", domain: "local", domain: "corp")
+      end
 
       assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :domain}}} =
-               Zeroconf.browse_services(zc, "_http._tcp", domain: "local", domain: "corp")
+               Zeroconf.browse_services(zc, "_http._tcp",
+                 domain: "local",
+                 domain: "corp",
+                 into: self()
+               )
 
       assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :interfce_index}}} =
                Zeroconf.register_alias(zc, "bad-opt.local", {10, 0, 0, 1}, interfce_index: 4)
@@ -1747,8 +1769,12 @@ defmodule Zeroconf.BonjourTest do
       assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :ttl}}} =
                Zeroconf.register_alias(zc, "dup-ttl.local", {10, 0, 0, 1}, ttl: 60, ttl: 120)
 
+      assert_raise Error, fn ->
+        Zeroconf.watch_record(zc, "bad-watch.local", :txt, ownr: self())
+      end
+
       assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :ownr}}} =
-               Zeroconf.watch_record(zc, "bad-watch.local", :txt, ownr: self())
+               Zeroconf.watch_record(zc, "bad-watch.local", :txt, ownr: self(), into: self())
 
       assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :interfce_index}}} =
                Zeroconf.resolve_address(zc, {127, 0, 0, 1}, interfce_index: 4)
@@ -1816,11 +1842,19 @@ defmodule Zeroconf.BonjourTest do
       assert {:error, %Error{reason: :invalid_option, detail: {:class, 0}}} =
                Zeroconf.register_record(zc, %{valid_rec | name: "bad-class.local", class: 0})
 
+      assert_raise Error, fn ->
+        Zeroconf.watch_record(zc, "bad-watch.local", 0)
+      end
+
       assert {:error, %Error{reason: :invalid_option, detail: {:type, 0}}} =
-               Zeroconf.watch_record(zc, "bad-watch.local", 0)
+               Zeroconf.watch_record(zc, "bad-watch.local", 0, into: self())
+
+      assert_raise Error, fn ->
+        Zeroconf.watch_record(zc, "bad-watch.local", :txt, class: 0)
+      end
 
       assert {:error, %Error{reason: :invalid_option, detail: {:class, 0}}} =
-               Zeroconf.watch_record(zc, "bad-watch.local", :txt, class: 0)
+               Zeroconf.watch_record(zc, "bad-watch.local", :txt, class: 0, into: self())
 
       assert {:error, %Error{reason: :invalid_option, detail: {:type, 0}}} =
                Zeroconf.reconfirm_record(zc, %{valid_rec | type: 0, ttl: nil})
@@ -1889,7 +1923,9 @@ defmodule Zeroconf.BonjourTest do
       assert FakeTransport.conn_closed?(transport, 2)
 
       # Watch custom numeric RR type (99) and class (3), and observe a goodbye reply with ttl: 0.
-      assert {:ok, watch_ref} = Zeroconf.watch_record(zc, "custom.local", 99, class: 3)
+      assert {:ok, watch_ref} =
+               Zeroconf.watch_record(zc, "custom.local", 99, class: 3, into: self())
+
       {:ok, watch_wire} = FakeTransport.peer_recv(transport, 1)
 
       {:ok, %Header{op: 8, client_context: watch_ctx}, {:query, q}} =
@@ -1975,7 +2011,7 @@ defmodule Zeroconf.BonjourTest do
       # 1. Start a browser in process A.
       owner_a =
         spawn(fn ->
-          {:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp", domain: "local")
+          {:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp", domain: "local", into: self())
           send(parent, {:browse_a_started, ref})
 
           receive do
@@ -2004,7 +2040,9 @@ defmodule Zeroconf.BonjourTest do
       {:ok, %Header{op: 8, client_context: ctx_b}, {:query, _}} = Frame.decode_frame(wire_b)
 
       # 3. While B is stalled indefinitely, a third owner can browse, receive events, and cancel.
-      assert {:ok, ref_c} = Zeroconf.browse_services(zc, "_ssh._tcp", domain: "local")
+      assert {:ok, ref_c} =
+               Zeroconf.browse_services(zc, "_ssh._tcp", domain: "local", into: self())
+
       {:ok, wire_c} = FakeTransport.peer_recv(transport, 1)
       {:ok, %Header{op: 6, client_context: ctx_c}, {:browse, _}} = Frame.decode_frame(wire_c)
 
@@ -2082,7 +2120,7 @@ defmodule Zeroconf.BonjourTest do
       :ok = FakeTransport.peer_send(transport, 1, late_ptr)
 
       # 5. A third call completes immediately without timing out.
-      assert {:ok, ref_after} = Zeroconf.browse_services(zc, "_ipp._tcp")
+      assert {:ok, ref_after} = Zeroconf.browse_services(zc, "_ipp._tcp", into: self())
       {:ok, wire_after} = FakeTransport.peer_recv(transport, 1)
       {:ok, %Header{op: 6}, {:browse, _}} = Frame.decode_frame(wire_after)
       assert :ok = Zeroconf.cancel(zc, ref_after)
@@ -2454,7 +2492,7 @@ defmodule Zeroconf.BonjourTest do
       # ALWAYS returns ver=2 because both paths go through Server.sync_notify/3.
       {zc, transport} = start_zeroconf_bonjour()
 
-      {:ok, browse_ref} = Zeroconf.browse_services(zc, "_http._tcp")
+      {:ok, browse_ref} = Zeroconf.browse_services(zc, "_http._tcp", into: self())
       {:ok, browse_wire} = FakeTransport.peer_recv(transport, 1)
       {:ok, %Header{op: 6, client_context: browse_ctx}, _} = Frame.decode_frame(browse_wire)
 
@@ -2632,7 +2670,7 @@ defmodule Zeroconf.BonjourTest do
       # 1. Repeated failed subtype browse_services (async_error bad_param).
       for _ <- 1..3 do
         assert {:ok, ref} =
-                 Zeroconf.browse_services(zc, "_http._tcp,_sub1,_sub2", owner: owner)
+                 Zeroconf.browse_services(zc, "_http._tcp,_sub1,_sub2", into: owner)
 
         {:ok, wire} = FakeTransport.peer_recv(transport, 1)
         {:ok, %Header{op: 6, client_context: ctx}, _} = Frame.decode_frame(wire)
@@ -2667,7 +2705,7 @@ defmodule Zeroconf.BonjourTest do
       end
 
       # 2. Failed watch_record (async_error bad_param).
-      assert {:ok, wr_ref} = Zeroconf.watch_record(zc, "bad.local", :txt, owner: owner)
+      assert {:ok, wr_ref} = Zeroconf.watch_record(zc, "bad.local", :txt, into: owner)
       {:ok, wr_wire} = FakeTransport.peer_recv(transport, 1)
       {:ok, %Header{op: 8, client_context: wr_ctx}, _} = Frame.decode_frame(wr_wire)
       assert owner_monitored?(zc, owner)
@@ -2827,12 +2865,12 @@ defmodule Zeroconf.BonjourTest do
       parent = self()
       owner = spawn(fn -> forward_zeroconf_loop(parent, :shared) end)
 
-      assert {:ok, ref_ok} = Zeroconf.browse_services(zc, "_http._tcp", owner: owner)
+      assert {:ok, ref_ok} = Zeroconf.browse_services(zc, "_http._tcp", into: owner)
       {:ok, wire_ok} = FakeTransport.peer_recv(transport, 1)
       {:ok, %Header{op: 6, client_context: ctx_ok}, _} = Frame.decode_frame(wire_ok)
 
       assert {:ok, ref_fail} =
-               Zeroconf.browse_services(zc, "_http._tcp,_bad1,_bad2", owner: owner)
+               Zeroconf.browse_services(zc, "_http._tcp,_bad1,_bad2", into: owner)
 
       {:ok, wire_fail} = FakeTransport.peer_recv(transport, 1)
       {:ok, %Header{op: 6, client_context: ctx_fail}, _} = Frame.decode_frame(wire_fail)
@@ -2946,7 +2984,7 @@ defmodule Zeroconf.BonjourTest do
       parent = self()
       owner0 = spawn_link(fn -> forward_zeroconf_loop(parent, :owner0) end)
 
-      assert {:ok, ref0} = Zeroconf.browse_services(zc0, "_http._tcp", owner: owner0)
+      assert {:ok, ref0} = Zeroconf.browse_services(zc0, "_http._tcp", into: owner0)
       {:ok, _w0} = FakeTransport.peer_recv(transport0, 1)
       assert owner_monitored?(zc0, owner0)
 
@@ -2973,9 +3011,9 @@ defmodule Zeroconf.BonjourTest do
       owner1 = spawn_link(fn -> forward_zeroconf_loop(parent, :owner1) end)
       owner2 = spawn_link(fn -> forward_zeroconf_loop(parent, :owner2) end)
 
-      assert {:ok, b1} = Zeroconf.browse_services(zc1, "_http._tcp", owner: owner1)
+      assert {:ok, b1} = Zeroconf.browse_services(zc1, "_http._tcp", into: owner1)
       {:ok, _} = FakeTransport.peer_recv(transport1, 1)
-      assert {:ok, b2} = Zeroconf.watch_record(zc1, "x.local", :txt, owner: owner2)
+      assert {:ok, b2} = Zeroconf.watch_record(zc1, "x.local", :txt, into: owner2)
       {:ok, _} = FakeTransport.peer_recv(transport1, 1)
 
       :ok = FakeTransport.peer_close(transport1, 1)
@@ -2998,7 +3036,7 @@ defmodule Zeroconf.BonjourTest do
       zc2_mon = Process.monitor(zc2)
       owner3 = spawn_link(fn -> forward_zeroconf_loop(parent, :owner3) end)
 
-      assert {:ok, b3} = Zeroconf.browse_services(zc2, "_ssh._tcp", owner: owner3)
+      assert {:ok, b3} = Zeroconf.browse_services(zc2, "_ssh._tcp", into: owner3)
       {:ok, _} = FakeTransport.peer_recv(transport2, 1)
       assert {:ok, w3} = Zeroconf.Server.watch_host(zc2, "box.local", owner: owner3)
       {:ok, _} = FakeTransport.peer_recv(transport2, 1)
@@ -3149,6 +3187,475 @@ defmodule Zeroconf.BonjourTest do
                Frame.decode_frame(rec_remove)
 
       assert_all_layers_clean!(zc, bonjour_server, owner)
+    end
+  end
+
+  describe "lazy discovery streams and into: pid opt-in (C19)" do
+    defmodule BrowseCollector do
+      @moduledoc false
+      use GenServer
+
+      def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+      def events(pid), do: GenServer.call(pid, :events)
+      def ref(pid), do: GenServer.call(pid, :ref)
+
+      @impl true
+      def init(opts) do
+        zc = Keyword.fetch!(opts, :zc)
+        type = Keyword.fetch!(opts, :type)
+        parent = Keyword.fetch!(opts, :parent)
+        {:ok, ref} = Zeroconf.browse_services(zc, type, domain: "local", into: self())
+        {:ok, %{zc: zc, ref: ref, parent: parent, events: []}}
+      end
+
+      @impl true
+      def handle_call(:events, _from, state) do
+        {:reply, Enum.reverse(state.events), state}
+      end
+
+      def handle_call(:ref, _from, state) do
+        {:reply, state.ref, state}
+      end
+
+      @impl true
+      def handle_info({ref, event}, %{ref: ref} = state) do
+        send(state.parent, {:collector_event, ref, event})
+        {:noreply, %{state | events: [event | state.events]}}
+      end
+    end
+
+    test "discovery streams are lazy and send zero wire frames until enumerated" do
+      {zc, transport} = start_zeroconf_bonjour()
+      bonjour_server = :sys.get_state(zc).backend_state.server
+
+      svc_stream = Zeroconf.browse_services(zc, "_http._tcp", domain: "local")
+      types_stream = Zeroconf.browse_service_types(zc, domain: "local")
+      domains_stream = Zeroconf.browse_domains(zc, type: :browse)
+      record_stream = Zeroconf.watch_record(zc, "box.local", :txt)
+
+      for stream <- [svc_stream, types_stream, domains_stream, record_stream] do
+        assert Enumerable.impl_for(stream) != nil
+      end
+
+      assert {:error, :timeout} = FakeTransport.peer_recv(transport, 1, 30)
+      assert :sys.get_state(zc).backend_state.handles == %{}
+      assert :sys.get_state(bonjour_server).mux.operations == %{}
+
+      # Enumerating each stream opens its wire op and cancels cleanly after Enum.take(1).
+      t_types = Task.async(fn -> Enum.take(types_stream, 1) end)
+      {:ok, types_wire} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, %Header{op: 6, client_context: types_ctx}, {:browse, _}} =
+        Frame.decode_frame(types_wire)
+
+      {:ok, types_reply} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "_http",
+             regtype: "_tcp.local.",
+             domain: "."
+           }},
+          types_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, types_reply)
+      assert [{:service_type_added, "_http._tcp", "local", 4}] == Task.await(t_types, 2_000)
+
+      {:ok, types_cancel} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^types_ctx}, :cancel} =
+               Frame.decode_frame(types_cancel)
+
+      t_dom = Task.async(fn -> Enum.take(domains_stream, 1) end)
+      {:ok, dom_wire} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, %Header{op: 4, client_context: dom_ctx}, {:enumeration, _}} =
+        Frame.decode_frame(dom_wire)
+
+      {:ok, dom_reply} =
+        Frame.encode_reply(
+          {:enumeration_reply,
+           %{flags: Frame.flag_add(), interface_index: 0, error: 0, domain: "local."}},
+          dom_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, dom_reply)
+      assert [{:domain_added, "local", 0}] == Task.await(t_dom, 2_000)
+
+      {:ok, dom_cancel} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^dom_ctx}, :cancel} =
+               Frame.decode_frame(dom_cancel)
+
+      t_rec = Task.async(fn -> Enum.take(record_stream, 1) end)
+      {:ok, rec_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 8, client_context: rec_ctx}, {:query, _}} = Frame.decode_frame(rec_wire)
+
+      {:ok, rec_reply} =
+        Frame.encode_reply(
+          {:query_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "box.local.",
+             rr_type: 16,
+             rr_class: 1,
+             rdata: <<3, "a=1">>,
+             ttl: 120
+           }},
+          rec_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, rec_reply)
+
+      assert [{:record_added, %Record{name: "box.local", type: :txt, rdata: <<3, "a=1">>}}] =
+               Task.await(t_rec, 2_000)
+
+      {:ok, rec_cancel} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^rec_ctx}, :cancel} =
+               Frame.decode_frame(rec_cancel)
+    end
+
+    test "browse_services stream continues past :all_for_now, cancels on Enum.take/2, and supports re-enumeration" do
+      {zc, transport} = start_zeroconf_bonjour()
+      bonjour_server = :sys.get_state(zc).backend_state.server
+
+      stream = Zeroconf.browse_services(zc, "_http._tcp", domain: "local")
+      assert {:error, :timeout} = FakeTransport.peer_recv(transport, 1, 30)
+
+      # First enumeration: take 3 payloads across :all_for_now.
+      t1 = Task.async(fn -> Enum.take(stream, 3) end)
+      {:ok, wire1} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: ctx1}, {:browse, _}} = Frame.decode_frame(wire1)
+
+      {:ok, r1} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "First",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx1
+        )
+
+      {:ok, r2} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "Second",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx1
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, r1 <> r2)
+
+      assert [
+               {:service_added, %Instance{name: "First", type: "_http._tcp", domain: "local"}},
+               :all_for_now,
+               {:service_added, %Instance{name: "Second", type: "_http._tcp", domain: "local"}}
+             ] = Task.await(t1, 2_000)
+
+      {:ok, cancel1} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx1}, :cancel} =
+               Frame.decode_frame(cancel1)
+
+      assert :sys.get_state(zc).backend_state.handles == %{}
+      assert :sys.get_state(bonjour_server).mux.operations == %{}
+
+      # Re-enumerating the same stream opens a fresh independent wire operation.
+      t2 = Task.async(fn -> Enum.take(stream, 1) end)
+      {:ok, wire2} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: ctx2}, {:browse, _}} = Frame.decode_frame(wire2)
+      assert ctx2 != ctx1
+
+      {:ok, r3} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "Third",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx2
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, r3)
+
+      assert [{:service_added, %Instance{name: "Third", type: "_http._tcp", domain: "local"}}] =
+               Task.await(t2, 2_000)
+
+      {:ok, cancel2} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx2}, :cancel} =
+               Frame.decode_frame(cancel2)
+
+      assert :sys.get_state(zc).backend_state.handles == %{}
+      assert :sys.get_state(bonjour_server).mux.operations == %{}
+    end
+
+    test "daemon async_error during stream enumeration raises %Zeroconf.Error{} and cleans up" do
+      {zc, transport} = start_zeroconf_bonjour()
+      bonjour_server = :sys.get_state(zc).backend_state.server
+
+      stream = Zeroconf.browse_services(zc, "_http._tcp,_sub1,_sub2")
+
+      task =
+        Task.async(fn ->
+          try do
+            Enum.take(stream, 1)
+            :unexpected_ok
+          rescue
+            e in Error -> {:raised, e}
+          end
+        end)
+
+      {:ok, wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: ctx}, _} = Frame.decode_frame(wire)
+
+      {:ok, err_wire} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}},
+          ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, err_wire)
+
+      {:ok, cancel_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx}, :cancel} =
+               Frame.decode_frame(cancel_wire)
+
+      assert {:raised, %Error{reason: :daemon_error, detail: :bad_param}} =
+               Task.await(task, 2_000)
+
+      assert :sys.get_state(zc).backend_state.handles == %{}
+      assert :sys.get_state(bonjour_server).mux.operations == %{}
+    end
+
+    @tag capture_log: true
+    test "daemon disconnect during stream enumeration raises %Zeroconf.Error{reason: :disconnected}" do
+      Process.flag(:trap_exit, true)
+      {zc, transport} = start_zeroconf_bonjour()
+      zc_mon = Process.monitor(zc)
+
+      stream = Zeroconf.browse_services(zc, "_http._tcp", domain: "local")
+
+      task =
+        Task.async(fn ->
+          try do
+            Enum.take(stream, 3)
+            :unexpected_ok
+          rescue
+            e in Error -> {:raised, e}
+          end
+        end)
+
+      {:ok, wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: ctx}, _} = Frame.decode_frame(wire)
+
+      {:ok, reply} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: Bitwise.bor(Frame.flag_add(), Frame.flag_more_coming()),
+             interface_index: 4,
+             error: 0,
+             name: "BeforeDrop",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, reply)
+      :ok = FakeTransport.peer_close(transport, 1)
+
+      assert {:raised, %Error{reason: :disconnected}} = Task.await(task, 2_000)
+      assert_receive {:DOWN, ^zc_mon, :process, ^zc, {:disconnected, :closed}}, 2_000
+    end
+
+    test "into: pid subscribes immediately with caller != pid, cleans up on recipient death, and works in a GenServer" do
+      {zc, transport} = start_zeroconf_bonjour()
+      bonjour_server = :sys.get_state(zc).backend_state.server
+      parent = self()
+
+      # 1. caller != pid recipient ownership and death cleanup on wire.
+      recipient = spawn(fn -> forward_zeroconf_loop(parent, :recipient) end)
+
+      assert {:ok, ref} =
+               Zeroconf.browse_services(zc, "_http._tcp", domain: "local", into: recipient)
+
+      {:ok, wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: ctx}, _} = Frame.decode_frame(wire)
+
+      assert owner_monitored?(zc, recipient)
+      refute owner_monitored?(zc, self())
+
+      {:ok, reply} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "ToRecipient",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, reply)
+
+      assert_receive {:forwarded, :recipient,
+                      {^ref, {:service_added, %Instance{name: "ToRecipient"}}}},
+                     2_000
+
+      assert_receive {:forwarded, :recipient, {^ref, :all_for_now}}, 2_000
+      refute_receive {^ref, _}, 30
+
+      Process.exit(recipient, :kill)
+      {:ok, cancel_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx}, :cancel} =
+               Frame.decode_frame(cancel_wire)
+
+      assert_all_layers_clean!(zc, bonjour_server, recipient)
+
+      # 2. GenServer usage with into: self() receives events via handle_info and cleans up on stop.
+      {:ok, collector} = BrowseCollector.start_link(zc: zc, type: "_ssh._tcp", parent: parent)
+      gs_ref = BrowseCollector.ref(collector)
+      {:ok, gs_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: gs_ctx}, _} = Frame.decode_frame(gs_wire)
+
+      {:ok, gs_reply} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "FromGenServer",
+             regtype: "_ssh._tcp.",
+             domain: "local."
+           }},
+          gs_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, gs_reply)
+
+      assert_receive {:collector_event, ^gs_ref,
+                      {:service_added, %Instance{name: "FromGenServer"}}},
+                     2_000
+
+      assert_receive {:collector_event, ^gs_ref, :all_for_now}, 2_000
+
+      assert [
+               {:service_added, %Instance{name: "FromGenServer", type: "_ssh._tcp"}},
+               :all_for_now
+             ] = BrowseCollector.events(collector)
+
+      :ok = GenServer.stop(collector)
+      {:ok, gs_cancel} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^gs_ctx}, :cancel} =
+               Frame.decode_frame(gs_cancel)
+
+      assert_all_layers_clean!(zc, bonjour_server, collector)
+    end
+
+    test "rejects :owner on discovery without sending wire frames while keeping :owner on publishing" do
+      {zc, transport} = start_zeroconf_bonjour()
+      bonjour_server = :sys.get_state(zc).backend_state.server
+      parent = self()
+
+      # Stream mode raises %Error{reason: :invalid_option, detail: {:unknown_option, :owner}}.
+      for fun <- [
+            fn -> Zeroconf.browse_services(zc, "_http._tcp", owner: self()) end,
+            fn -> Zeroconf.browse_service_types(zc, owner: self()) end,
+            fn -> Zeroconf.browse_domains(zc, owner: self()) end,
+            fn -> Zeroconf.watch_record(zc, "box.local", :txt, owner: self()) end
+          ] do
+        err = assert_raise Error, fun
+        assert err.reason == :invalid_option
+        assert err.detail == {:unknown_option, :owner}
+      end
+
+      # Message mode (with into: pid) returns an :invalid_option error tuple.
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :owner}}} =
+               Zeroconf.browse_services(zc, "_http._tcp", into: self(), owner: self())
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :owner}}} =
+               Zeroconf.browse_service_types(zc, into: self(), owner: self())
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :owner}}} =
+               Zeroconf.browse_domains(zc, into: self(), owner: self())
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :owner}}} =
+               Zeroconf.watch_record(zc, "box.local", :txt, into: self(), owner: self())
+
+      assert {:error, :timeout} = FakeTransport.peer_recv(transport, 1, 30)
+
+      # Publishing still accepts :owner and monitors that owner process.
+      pub_owner = spawn(fn -> forward_zeroconf_loop(parent, :pub_owner) end)
+
+      reg_task =
+        Task.async(fn ->
+          Zeroconf.register_service(zc,
+            name: "PubOwner",
+            type: "_http._tcp",
+            port: 4000,
+            owner: pub_owner
+          )
+        end)
+
+      {:ok, reg_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 5, client_context: reg_ctx}, _} = Frame.decode_frame(reg_wire)
+
+      {:ok, reg_reply} =
+        Frame.encode_reply(
+          {:reg_service_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 0,
+             error: 0,
+             name: "PubOwner",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          reg_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, reg_reply)
+      assert {:ok, _reg_ref, %Service{name: "PubOwner"}} = Task.await(reg_task, 2_000)
+      assert owner_monitored?(zc, pub_owner)
+
+      Process.exit(pub_owner, :kill)
+      {:ok, reg_cancel} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^reg_ctx}, :cancel} =
+               Frame.decode_frame(reg_cancel)
+
+      assert_all_layers_clean!(zc, bonjour_server, pub_owner)
     end
   end
 
