@@ -1,5 +1,7 @@
 defmodule Zeroconf.Bonjour.Wire.CVerifyTest do
-  use ExUnit.Case, async: true
+  # CVerify compiles/runs Apple's C ABI harness via System.cmd (~20 subprocesses);
+  # keep async: false so OS subprocess bursts don't starve timing-sensitive BEAM tests.
+  use ExUnit.Case, async: false
 
   import Bitwise, only: [bor: 2]
 

@@ -262,6 +262,24 @@ defmodule Zeroconf.Bonjour.Server do
   end
 
   @doc """
+  Asynchronously cancels an active operation or removes an active registered
+  record without blocking the caller.
+  """
+  @spec cancel_async(GenServer.server(), term()) :: :ok
+  def cancel_async(server, ref) do
+    GenServer.cast(server, {:cancel, ref})
+  end
+
+  @doc """
+  Asynchronously sends `message` to `recipient` from the server process,
+  ordering it strictly after all frames dispatched by the current read turn.
+  """
+  @spec sync_notify(GenServer.server(), pid(), term()) :: :ok
+  def sync_notify(server, recipient, message) when is_pid(recipient) do
+    GenServer.cast(server, {:sync_notify, recipient, message})
+  end
+
+  @doc """
   Stops the server cleanly, closing any open transport socket.
   """
   @spec stop(GenServer.server(), timeout()) :: :ok
@@ -423,6 +441,11 @@ defmodule Zeroconf.Bonjour.Server do
   @impl GenServer
   def handle_cast({:cancel, ref}, state) do
     {:noreply, perform_cancel(state, ref)}
+  end
+
+  def handle_cast({:sync_notify, recipient, message}, state) when is_pid(recipient) do
+    Kernel.send(recipient, message)
+    {:noreply, state}
   end
 
   def handle_cast(_msg, state) do

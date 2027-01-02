@@ -1556,6 +1556,716 @@ defmodule Zeroconf.BonjourTest do
     end
   end
 
+  describe "non-blocking pending requests (C8)" do
+    test "stalled infinite reverse lookup never blocks browse, events, cancel, or owner-death cleanup" do
+      {zc, transport} = start_zeroconf_bonjour()
+      parent = self()
+
+      # 1. Start a browser in process A.
+      owner_a =
+        spawn(fn ->
+          {:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp", domain: "local")
+          send(parent, {:browse_a_started, ref})
+
+          receive do
+            {:zeroconf, ^ref, event} -> send(parent, {:browse_a_event, event})
+          end
+
+          receive do
+            :exit -> :ok
+          end
+        end)
+
+      assert_receive {:browse_a_started, _ref_a}
+      {:ok, wire_a} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: ctx_a}, {:browse, _}} = Frame.decode_frame(wire_a)
+
+      # 2. Start an unanswered reverse lookup with timeout: :infinity in process B.
+      caller_b =
+        spawn(fn ->
+          send(parent, :lookup_b_starting)
+          res = Zeroconf.resolve_address(zc, {192, 168, 1, 50}, timeout: :infinity)
+          send(parent, {:lookup_b_result, res})
+        end)
+
+      assert_receive :lookup_b_starting
+      {:ok, wire_b} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 8, client_context: ctx_b}, {:query, _}} = Frame.decode_frame(wire_b)
+
+      # 3. While B is stalled indefinitely, a third owner can browse, receive events, and cancel.
+      assert {:ok, ref_c} = Zeroconf.browse_services(zc, "_ssh._tcp", domain: "local")
+      {:ok, wire_c} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: ctx_c}, {:browse, _}} = Frame.decode_frame(wire_c)
+
+      {:ok, ssh_reply} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "Box",
+             regtype: "_ssh._tcp.",
+             domain: "local."
+           }},
+          ctx_c
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, ssh_reply)
+
+      assert_receive {:zeroconf, ^ref_c,
+                      {:service_added, %Instance{name: "Box", type: "_ssh._tcp"}}}
+
+      assert_receive {:zeroconf, ^ref_c, :all_for_now}
+
+      assert :ok = Zeroconf.cancel(zc, ref_c)
+      {:ok, cancel_c} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx_c}, :cancel} =
+               Frame.decode_frame(cancel_c)
+
+      # Process A also receives events while B is stalled.
+      {:ok, http_reply} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "Web",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx_a
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, http_reply)
+      assert_receive {:browse_a_event, {:service_added, %Instance{name: "Web"}}}
+
+      # 4. Exit both B and A; both pending lookup and browse cancel promptly.
+      Process.exit(caller_b, :kill)
+      Process.exit(owner_a, :kill)
+
+      {:ok, cancel_1} = FakeTransport.peer_recv(transport, 1)
+      {:ok, cancel_2} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 63, client_context: c1}, :cancel} = Frame.decode_frame(cancel_1)
+      {:ok, %Header{op: 63, client_context: c2}, :cancel} = Frame.decode_frame(cancel_2)
+      assert MapSet.new([c1, c2]) == MapSet.new([ctx_a, ctx_b])
+
+      # Late PTR reply for dead caller B is harmless.
+      {:ok, late_ptr} =
+        Frame.encode_reply(
+          {:query_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "50.1.168.192.in-addr.arpa.",
+             rr_type: 12,
+             rr_class: 1,
+             rdata: <<4, "late", 5, "local", 0>>,
+             ttl: 120
+           }},
+          ctx_b
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, late_ptr)
+
+      # 5. A third call completes immediately without timing out.
+      assert {:ok, ref_after} = Zeroconf.browse_services(zc, "_ipp._tcp")
+      {:ok, wire_after} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6}, {:browse, _}} = Frame.decode_frame(wire_after)
+      assert :ok = Zeroconf.cancel(zc, ref_after)
+      {:ok, _cancel_after} = FakeTransport.peer_recv(transport, 1)
+
+      state = :sys.get_state(zc)
+      assert state.pending == %{}
+      assert state.backend_state.pending == %{}
+    end
+
+    test "concurrent pending lookups and registrations complete out of order" do
+      {zc, transport} = start_zeroconf_bonjour()
+      owner = self()
+
+      t_addr1 =
+        Task.async(fn -> Zeroconf.resolve_address(zc, {192, 168, 1, 10}, timeout: 2_000) end)
+
+      {:ok, w1} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 8, client_context: ctx1}, {:query, _}} = Frame.decode_frame(w1)
+
+      t_addr2 =
+        Task.async(fn -> Zeroconf.resolve_address(zc, {192, 168, 1, 20}, timeout: 2_000) end)
+
+      {:ok, w2} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 8, client_context: ctx2}, {:query, _}} = Frame.decode_frame(w2)
+
+      t_reg =
+        Task.async(fn ->
+          Zeroconf.register_service(zc,
+            name: "Concurrent",
+            type: "_http._tcp",
+            port: 4000,
+            owner: owner
+          )
+        end)
+
+      {:ok, w3} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 5, client_context: ctx3}, {:reg_service, _}} = Frame.decode_frame(w3)
+
+      # Complete in reverse order: reg -> addr2 -> addr1.
+      {:ok, reg_reply} =
+        Frame.encode_reply(
+          {:reg_service_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 0,
+             error: 0,
+             name: "Concurrent",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx3
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, reg_reply)
+      assert {:ok, svc_ref, %Service{name: "Concurrent"}} = Task.await(t_reg, 2_000)
+
+      {:ok, ptr2} =
+        Frame.encode_reply(
+          {:query_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 0,
+             error: 0,
+             name: "20.1.168.192.in-addr.arpa.",
+             rr_type: 12,
+             rr_class: 1,
+             rdata: <<3, "two", 5, "local", 0>>,
+             ttl: 120
+           }},
+          ctx2
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, ptr2)
+      assert {:ok, "two.local"} = Task.await(t_addr2, 2_000)
+      {:ok, cancel2} = FakeTransport.peer_recv(transport, 1)
+      assert {:ok, %Header{op: 63, client_context: ^ctx2}, :cancel} = Frame.decode_frame(cancel2)
+
+      {:ok, ptr1} =
+        Frame.encode_reply(
+          {:query_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 0,
+             error: 0,
+             name: "10.1.168.192.in-addr.arpa.",
+             rr_type: 12,
+             rr_class: 1,
+             rdata: <<3, "one", 5, "local", 0>>,
+             ttl: 120
+           }},
+          ctx1
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, ptr1)
+      assert {:ok, "one.local"} = Task.await(t_addr1, 2_000)
+      {:ok, cancel1} = FakeTransport.peer_recv(transport, 1)
+      assert {:ok, %Header{op: 63, client_context: ^ctx1}, :cancel} = Frame.decode_frame(cancel1)
+
+      assert :ok = Zeroconf.cancel(zc, svc_ref)
+      {:ok, _cancel3} = FakeTransport.peer_recv(transport, 1)
+    end
+
+    test "finite resolve timeout cancels on wire and ignores late reply" do
+      {zc, transport} = start_zeroconf_bonjour()
+
+      assert {:error, %Error{reason: :timeout, detail: :resolve_address}} =
+               Zeroconf.resolve_address(zc, {192, 168, 1, 77}, timeout: 40)
+
+      {:ok, wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 8, client_context: ctx}, {:query, _}} = Frame.decode_frame(wire)
+      {:ok, cancel_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx}, :cancel} =
+               Frame.decode_frame(cancel_wire)
+
+      # Late reply after timeout is ignored harmlessly.
+      {:ok, late} =
+        Frame.encode_reply(
+          {:query_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 0,
+             error: 0,
+             name: "77.1.168.192.in-addr.arpa.",
+             rr_type: 12,
+             rr_class: 1,
+             rdata: <<4, "late", 5, "local", 0>>,
+             ttl: 120
+           }},
+          ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, late)
+      assert :sys.get_state(zc).pending == %{}
+      assert :sys.get_state(zc).backend_state.pending == %{}
+    end
+
+    @tag capture_log: true
+    test "daemon disconnect retires all pending requests once with :disconnected" do
+      Process.flag(:trap_exit, true)
+      {zc, transport} = start_zeroconf_bonjour()
+      mon = Process.monitor(zc)
+
+      t_addr =
+        Task.async(fn -> Zeroconf.resolve_address(zc, {192, 168, 1, 50}, timeout: :infinity) end)
+
+      {:ok, _w1} = FakeTransport.peer_recv(transport, 1)
+
+      t_reg =
+        Task.async(fn ->
+          Zeroconf.register_service(zc, name: "Drop", type: "_http._tcp", port: 4000)
+        end)
+
+      {:ok, _w2} = FakeTransport.peer_recv(transport, 1)
+
+      t_alias =
+        Task.async(fn ->
+          Zeroconf.register_alias(zc, "drop.local", {192, 168, 1, 50})
+        end)
+
+      {:ok, _w3} = FakeTransport.peer_recv(transport, 1)
+
+      :ok = FakeTransport.peer_close(transport, 1)
+
+      assert {:error, %Error{reason: :disconnected, detail: :closed}} = Task.await(t_addr, 2_000)
+      assert {:error, %Error{reason: :disconnected, detail: :closed}} = Task.await(t_reg, 2_000)
+      assert {:error, %Error{reason: :disconnected, detail: :closed}} = Task.await(t_alias, 2_000)
+      assert_receive {:DOWN, ^mon, :process, ^zc, {:disconnected, :closed}}
+    end
+
+    test "stale MoreComing grace timer cannot prematurely complete a newer resolve reply" do
+      {zc, transport} = start_zeroconf_bonjour()
+      inst = %Instance{name: "Printer", type: "_ipp._tcp", domain: "local", interface_index: 4}
+
+      resolve_task = Task.async(fn -> Zeroconf.resolve_service(zc, inst, timeout: 2_000) end)
+
+      {:ok, res_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 7, client_context: res_ctx}, {:resolve, _}} = Frame.decode_frame(res_wire)
+
+      # Deliver first MoreComing reply so Bonjour arms grace timer #1.
+      {:ok, reply1} =
+        Frame.encode_reply(
+          {:resolve_reply,
+           %{
+             flags: Frame.flag_more_coming(),
+             interface_index: 4,
+             error: 0,
+             fullname: "Printer._ipp._tcp.local.",
+             target: "printer.local.",
+             port: 631,
+             txt_record: <<5, "ver=1">>
+           }},
+          res_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, reply1)
+
+      # Wait for Bonjour to record grace_timer_id #1.
+      [{pending_ref, %{grace_timer_id: stale_timer_id}}] =
+        wait_for_pending_grace(zc, 40)
+
+      assert is_reference(stale_timer_id)
+
+      # Deliver second MoreComing reply so grace timer #2 supersedes #1.
+      {:ok, reply2} =
+        Frame.encode_reply(
+          {:resolve_reply,
+           %{
+             flags: Frame.flag_more_coming(),
+             interface_index: 4,
+             error: 0,
+             fullname: "Printer._ipp._tcp.local.",
+             target: "printer.local.",
+             port: 631,
+             txt_record: <<5, "ver=2">>
+           }},
+          res_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, reply2)
+      wait_for_new_grace_id(zc, pending_ref, stale_timer_id, 40)
+
+      # Inject stale tick and barrier messages from reply1; both MUST be ignored.
+      send(zc, {:bonjour_resolve_grace_tick, pending_ref, stale_timer_id})
+      send(zc, {:bonjour_resolve_grace, pending_ref, stale_timer_id})
+      assert Map.has_key?(:sys.get_state(zc).backend_state.pending, pending_ref)
+
+      # Deliver the final reply (flags: 0) and confirm ver=3 wins.
+      {:ok, reply3} =
+        Frame.encode_reply(
+          {:resolve_reply,
+           %{
+             flags: 0,
+             interface_index: 4,
+             error: 0,
+             fullname: "Printer._ipp._tcp.local.",
+             target: "printer.local.",
+             port: 631,
+             txt_record: <<5, "ver=3">>
+           }},
+          res_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, reply3)
+      assert {:ok, %Service{txt: [{"ver", "3"}], port: 631}} = Task.await(resolve_task, 2_000)
+
+      {:ok, cancel_res} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^res_ctx}, :cancel} =
+               Frame.decode_frame(cancel_res)
+    end
+
+    test "short resolve_service deadlines clamp MoreComing grace timer and preserve interleaved same-read bursts" do
+      inst = %Instance{name: "Short", type: "_ipp._tcp", domain: "local", interface_index: 4}
+      test_pid = self()
+
+      reply1 = %{
+        flags: Frame.flag_more_coming(),
+        interface_index: 4,
+        error: 0,
+        fullname: "Short._ipp._tcp.local.",
+        target: "short.local.",
+        port: 631,
+        txt_record: <<5, "ver=1">>
+      }
+
+      reply2 = %{reply1 | flags: 0, txt_record: <<5, "ver=2">>}
+
+      # 1. Deterministic callback-level test: now + 10 ms yields 0 ms grace and uses
+      # Server.sync_notify/3 (no timer), ordering completion strictly after Bonjour.Server
+      # finishes dispatching the current read so reply2 supersedes ver=1.
+      ref1 = make_ref()
+      now = System.monotonic_time(:millisecond)
+
+      state1 = %Zeroconf.Bonjour{
+        server: test_pid,
+        pending: %{
+          ref1 => %{
+            kind: :resolve_service,
+            instance: inst,
+            deadline: now + 10,
+            latest: nil,
+            grace_timer: nil,
+            grace_timer_id: nil
+          }
+        }
+      }
+
+      assert {:ok, [], state1_after_first} =
+               Zeroconf.Bonjour.handle_info({:bonjour, ref1, {:resolve_reply, reply1}}, state1)
+
+      assert %{grace_timer: nil, grace_timer_id: tid1} = state1_after_first.pending[ref1]
+      assert is_reference(tid1)
+
+      assert_receive {:"$gen_cast",
+                      {:sync_notify, ^test_pid, {:bonjour_resolve_grace, ^ref1, ^tid1}}}
+
+      # Second frame in the same burst arrives before the sync_notify message -> ver=2 wins.
+      assert {:ok, [{:pending_reply, ^ref1, {:value, %Service{txt: [{"ver", "2"}], port: 631}}}],
+              state1_done} =
+               Zeroconf.Bonjour.handle_info(
+                 {:bonjour, ref1, {:resolve_reply, reply2}},
+                 state1_after_first
+               )
+
+      assert state1_done.pending == %{}
+      assert_receive {:"$gen_cast", {:cancel, ^ref1}}
+
+      assert {:ok, [], ^state1_done} =
+               Zeroconf.Bonjour.handle_info({:bonjour_resolve_grace, ref1, tid1}, state1_done)
+
+      # 2. Deterministic callback-level test: now + 80 ms clamps grace wait below 100 ms (~40 ms),
+      # and firing that timer completes with the buffered MoreComing service.
+      ref2 = make_ref()
+
+      state2 = %Zeroconf.Bonjour{
+        server: test_pid,
+        pending: %{
+          ref2 => %{
+            kind: :resolve_service,
+            instance: inst,
+            deadline: System.monotonic_time(:millisecond) + 80,
+            latest: nil,
+            grace_timer: nil,
+            grace_timer_id: nil
+          }
+        }
+      }
+
+      assert {:ok, [], state2_after} =
+               Zeroconf.Bonjour.handle_info({:bonjour, ref2, {:resolve_reply, reply1}}, state2)
+
+      assert %{grace_timer: t2, grace_timer_id: tid2} = state2_after.pending[ref2]
+      remaining_timer = Process.read_timer(t2)
+      assert remaining_timer == false or remaining_timer <= 45
+
+      # Stale tick is ignored; matching tick routes through Server.sync_notify/3 before completing.
+      assert {:ok, [], ^state2_after} =
+               Zeroconf.Bonjour.handle_info(
+                 {:bonjour_resolve_grace_tick, ref2, make_ref()},
+                 state2_after
+               )
+
+      assert {:ok, [], state2_after_tick} =
+               Zeroconf.Bonjour.handle_info(
+                 {:bonjour_resolve_grace_tick, ref2, tid2},
+                 state2_after
+               )
+
+      assert %{grace_timer: nil, grace_timer_id: ^tid2} = state2_after_tick.pending[ref2]
+
+      assert_receive {:"$gen_cast",
+                      {:sync_notify, ^test_pid, {:bonjour_resolve_grace, ^ref2, ^tid2}}}
+
+      assert {:ok, [{:pending_reply, ^ref2, {:value, %Service{txt: [{"ver", "1"}], port: 631}}}],
+              state2_done} =
+               Zeroconf.Bonjour.handle_info(
+                 {:bonjour_resolve_grace, ref2, tid2},
+                 state2_after_tick
+               )
+
+      assert state2_done.pending == %{}
+      assert_receive {:"$gen_cast", {:cancel, ^ref2}}
+
+      # 3. End-to-end interleaved-burst regression: single transport read containing
+      # ver=1 (MoreComing), 600 interleaved browse frames, and final ver=2 under both
+      # grace_ms == 0 (now + 10) and grace_ms > 0 (now + 43 -> 3 ms tick firing mid-burst)
+      # ALWAYS returns ver=2 because both paths go through Server.sync_notify/3.
+      {zc, transport} = start_zeroconf_bonjour()
+
+      {:ok, browse_ref} = Zeroconf.browse_services(zc, "_http._tcp")
+      {:ok, browse_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: browse_ctx}, _} = Frame.decode_frame(browse_wire)
+
+      {:ok, browse_frame} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: Bitwise.bor(Frame.flag_add(), Frame.flag_more_coming()),
+             interface_index: 4,
+             error: 0,
+             name: "Noise",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          browse_ctx
+        )
+
+      noise_frames = :binary.copy(browse_frame, 600)
+
+      for remaining_budget_ms <- [10, 43] do
+        task = Task.async(fn -> Zeroconf.resolve_service(zc, inst, timeout: 2_000) end)
+
+        {:ok, res_wire} = FakeTransport.peer_recv(transport, 1)
+
+        {:ok, %Header{op: 7, client_context: res_ctx}, {:resolve, _}} =
+          Frame.decode_frame(res_wire)
+
+        # Tighten Bonjour's resolve deadline so resolve_grace_ms/1 returns 0 (for 10 ms)
+        # or 3 ms (for 43 ms) deterministically without risking core's 2_000 ms call deadline.
+        :sys.replace_state(zc, fn st ->
+          [{pending_ref, entry}] = Map.to_list(st.backend_state.pending)
+
+          tight_entry = %{
+            entry
+            | deadline: System.monotonic_time(:millisecond) + remaining_budget_ms
+          }
+
+          %{st | backend_state: %{st.backend_state | pending: %{pending_ref => tight_entry}}}
+        end)
+
+        {:ok, f1} = Frame.encode_reply({:resolve_reply, reply1}, res_ctx)
+        {:ok, f2} = Frame.encode_reply({:resolve_reply, reply2}, res_ctx)
+
+        interleaved = IO.iodata_to_binary([f1, noise_frames, f2])
+        :ok = FakeTransport.peer_send(transport, 1, interleaved)
+
+        assert {:ok, %Service{txt: [{"ver", "2"}], port: 631, interface_index: 4}} =
+                 Task.await(task, 2_000)
+
+        {:ok, cancel_res} = FakeTransport.peer_recv(transport, 1)
+
+        assert {:ok, %Header{op: 63, client_context: ^res_ctx}, :cancel} =
+                 Frame.decode_frame(cancel_res)
+      end
+
+      assert :ok = Zeroconf.cancel(zc, browse_ref)
+      {:ok, _cancel_browse} = FakeTransport.peer_recv(transport, 1)
+    end
+
+    test "queued resolve_service honors core's pre-queue deadline for MoreComing grace timer" do
+      {zc, transport} = start_zeroconf_bonjour()
+      inst = %Instance{name: "Queued", type: "_ipp._tcp", domain: "local", interface_index: 4}
+
+      # Suspend Zeroconf.Server for 150 ms while a 1_000 ms resolve_service call sits queued,
+      # then verify Bonjour recorded core's pre-queue deadline rather than a post-resume deadline.
+      :sys.suspend(zc)
+      t0 = System.monotonic_time(:millisecond)
+      task = Task.async(fn -> Zeroconf.resolve_service(zc, inst, timeout: 1_000) end)
+      wait_for_queued_message(zc, 500)
+      t_queued = System.monotonic_time(:millisecond)
+      Process.sleep(150)
+      t_resume = System.monotonic_time(:millisecond)
+      :sys.resume(zc)
+
+      {:ok, res_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 7, client_context: ctx}, {:resolve, _}} = Frame.decode_frame(res_wire)
+
+      [{_pending_ref, entry}] = Map.to_list(:sys.get_state(zc).backend_state.pending)
+      assert entry.deadline >= t0 + 1_000 - 20
+      assert entry.deadline <= t_queued + 1_000 + 20
+      assert entry.deadline < t_resume + 1_000 - 100
+
+      {:ok, reply} =
+        Frame.encode_reply(
+          {:resolve_reply,
+           %{
+             flags: Frame.flag_more_coming(),
+             interface_index: 4,
+             error: 0,
+             fullname: "Queued._ipp._tcp.local.",
+             target: "queued.local.",
+             port: 631,
+             txt_record: <<5, "ver=1">>
+           }},
+          ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, reply)
+
+      assert {:ok, %Service{txt: [{"ver", "1"}], port: 631, interface_index: 4}} =
+               Task.await(task, 2_000)
+
+      {:ok, cancel_res} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx}, :cancel} =
+               Frame.decode_frame(cancel_res)
+    end
+
+    test "delayed Bonjour.Server honors short open timeout, non-blocking cancel_pending, and combined register_timeout" do
+      {zc, transport} = start_zeroconf_bonjour(register_timeout: 80)
+      bonjour_server = :sys.get_state(zc).backend_state.server
+
+      # 1. Suspended Bonjour.Server bounds resolve_address open call to caller's short timeout.
+      :sys.suspend(bonjour_server)
+      t0 = System.monotonic_time(:millisecond)
+
+      assert {:error, %Error{reason: :timeout, detail: :resolve_address}} =
+               Zeroconf.resolve_address(zc, {192, 168, 1, 55}, timeout: 40)
+
+      assert System.monotonic_time(:millisecond) - t0 < 400
+      :sys.resume(bonjour_server)
+      # Drain open+cancel cast pair that queued while suspended.
+      {:ok, open_w} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 8, client_context: open_ctx}, _} = Frame.decode_frame(open_w)
+      {:ok, cancel_w} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^open_ctx}, :cancel} =
+               Frame.decode_frame(cancel_w)
+
+      # 2. Cancelling a pending lookup while Bonjour.Server is suspended does NOT block Zeroconf.Server.
+      caller =
+        spawn(fn -> Zeroconf.resolve_address(zc, {192, 168, 1, 56}, timeout: :infinity) end)
+
+      {:ok, w2} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 8, client_context: ctx2}, _} = Frame.decode_frame(w2)
+
+      :sys.suspend(bonjour_server)
+      Process.exit(caller, :kill)
+
+      # Zeroconf.Server retires the pending entry immediately without blocking on suspended Bonjour.Server.
+      wait_for_empty_pending(zc, 40)
+      :sys.resume(bonjour_server)
+
+      {:ok, cancel_w2} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx2}, :cancel} =
+               Frame.decode_frame(cancel_w2)
+
+      # 3. Registration timeout includes open delay (suspended > register_timeout).
+      :sys.suspend(bonjour_server)
+      t1 = System.monotonic_time(:millisecond)
+
+      assert {:error, %Error{reason: :timeout, detail: :register_service}} =
+               Zeroconf.register_service(zc, name: "DelayedReg", type: "_http._tcp", port: 4000)
+
+      assert System.monotonic_time(:millisecond) - t1 < 400
+      :sys.resume(bonjour_server)
+
+      {:ok, reg_w} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 5, client_context: reg_ctx}, _} = Frame.decode_frame(reg_w)
+      {:ok, reg_cancel} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^reg_ctx}, :cancel} =
+               Frame.decode_frame(reg_cancel)
+    end
+  end
+
+  defp wait_for_pending_grace(_zc, 0), do: flunk("grace timer id never recorded")
+
+  defp wait_for_pending_grace(zc, attempts) do
+    case Map.to_list(:sys.get_state(zc).backend_state.pending) do
+      [{_ref, %{grace_timer_id: id}}] = entries when is_reference(id) ->
+        entries
+
+      _other ->
+        Process.sleep(5)
+        wait_for_pending_grace(zc, attempts - 1)
+    end
+  end
+
+  defp wait_for_new_grace_id(_zc, _ref, _old_id, 0),
+    do: flunk("new grace timer id never recorded")
+
+  defp wait_for_new_grace_id(zc, ref, old_id, attempts) do
+    case Map.fetch(:sys.get_state(zc).backend_state.pending, ref) do
+      {:ok, %{grace_timer_id: new_id}} when is_reference(new_id) and new_id != old_id ->
+        :ok
+
+      _other ->
+        Process.sleep(5)
+        wait_for_new_grace_id(zc, ref, old_id, attempts - 1)
+    end
+  end
+
+  defp wait_for_queued_message(_pid, 0), do: flunk("request never queued in server mailbox")
+
+  defp wait_for_queued_message(pid, attempts) do
+    case Process.info(pid, :message_queue_len) do
+      {:message_queue_len, n} when n > 0 ->
+        :ok
+
+      _other ->
+        Process.sleep(5)
+        wait_for_queued_message(pid, attempts - 1)
+    end
+  end
+
+  defp wait_for_empty_pending(_zc, 0),
+    do: flunk("pending map did not drain while server suspended")
+
+  defp wait_for_empty_pending(zc, attempts) do
+    state = :sys.get_state(zc)
+
+    if state.pending == %{} and state.backend_state.pending == %{} do
+      :ok
+    else
+      Process.sleep(5)
+      wait_for_empty_pending(zc, attempts - 1)
+    end
+  end
+
   defp wait_for_restarted(_name, _old_pid, 0), do: nil
 
   defp wait_for_restarted(name, old_pid, attempts) do
