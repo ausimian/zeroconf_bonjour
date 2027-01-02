@@ -51,6 +51,10 @@ defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
     GenServer.call(daemon, {:release_stalled_lookup, stall_token, response})
   end
 
+  def release_stalled_registration(daemon, stall_token) do
+    GenServer.call(daemon, {:release_stalled_registration, stall_token})
+  end
+
   def disconnect(daemon, reason), do: GenServer.call(daemon, {:disconnect, reason})
 
   # ---------------------------------------------------------------------------
@@ -193,6 +197,17 @@ defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
         state
       ) do
     send_resolve_response(state.transport, conn_id, ctx, req, {:ok, response})
+    {:reply, :ok, state}
+  end
+
+  def handle_call(
+        {:release_stalled_registration, {:bonjour_reg_stall, conn_id, ctx, req}},
+        _from,
+        state
+      ) do
+    base_type = req.regtype |> String.split(",", parts: 2) |> hd() |> ensure_dot()
+    domain = ensure_dot(req.domain)
+    send_reg_service_ok(state.transport, conn_id, ctx, req.name, base_type, domain)
     {:reply, :ok, state}
   end
 
@@ -373,6 +388,17 @@ defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
   # ---------------------------------------------------------------------------
 
   defp reply_reg_service(conn_id, ctx, req, state) do
+    case pop_script(state, {:stall_register_service, req.name}) do
+      {{:ok, notify_pid}, next_state} ->
+        send(notify_pid, {:stalled_registration, {:bonjour_reg_stall, conn_id, ctx, req}})
+        next_state
+
+      {:default, next_state} ->
+        reply_reg_service_immediate(conn_id, ctx, req, next_state)
+    end
+  end
+
+  defp reply_reg_service_immediate(conn_id, ctx, req, state) do
     {collision, next_state} = pop_script(state, {:service_collision, req.name})
     no_auto_rename? = band(req.flags, Frame.flag_no_auto_rename()) != 0
     base_type = req.regtype |> String.split(",", parts: 2) |> hd() |> ensure_dot()

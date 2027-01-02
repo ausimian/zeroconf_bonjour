@@ -20,6 +20,8 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
       stall_registration: true,
       stall_resolve_address: true,
       supports_stalled_lookup: true,
+      supports_stalled_registration_late_reply: true,
+      tracks_server_abandoned_pending: false,
       dual_stack_coalescing: false,
       async_update_record_errors: true,
       observed_record_ttl: :integer,
@@ -83,6 +85,12 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
   end
 
   @impl Zeroconf.Contract.Fixture
+  def baseline_monitor_pids(zc) do
+    %{backend_state: %{server: bonjour_server}} = :sys.get_state(zc)
+    [bonjour_server]
+  end
+
+  @impl Zeroconf.Contract.Fixture
   def capture_handle(%{zc: zc}, ref) when is_reference(ref) do
     {:captured, lookup_client_context!(zc, ref)}
   end
@@ -139,6 +147,16 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
   @impl Zeroconf.Contract.Fixture
   def release_stalled_lookup(%{daemon: daemon}, stall_token, response) do
     FakeDaemon.release_stalled_lookup(daemon, stall_token, response)
+  end
+
+  @impl Zeroconf.Contract.Fixture
+  def script_stalled_register_service(%{daemon: daemon}, name, notify_pid) do
+    FakeDaemon.put_script(daemon, {:stall_register_service, name}, notify_pid)
+  end
+
+  @impl Zeroconf.Contract.Fixture
+  def release_stalled_registration(%{daemon: daemon}, stall_token) do
+    FakeDaemon.release_stalled_registration(daemon, stall_token)
   end
 
   @impl Zeroconf.Contract.Fixture

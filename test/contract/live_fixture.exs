@@ -21,13 +21,18 @@ defmodule Zeroconf.Bonjour.Contract.LiveFixture do
       exact_txt_order: true,
       observed_record_ttl: :integer,
       strip_avahi_cookie_txt: false,
+      check_avahi_dual_stack_env: false,
+      strict_local_host_reverse_match: false,
       supports_multicast_ptr_registration: true
     }
   end
 
   @impl Zeroconf.Contract.LiveFixture
   def platform_exceptions do
-    %{}
+    %{
+      local_host_reverse_match:
+        "macOS host LAN IPs may resolve to non-.local DHCP/cloud PTRs or run on loopback-only CI runners; Bonjour verifies exact .local reverse matching via synthetic RFC 5737 ForceMulticast PTR registration."
+    }
   end
 
   @impl Zeroconf.Contract.LiveFixture
@@ -43,5 +48,11 @@ defmodule Zeroconf.Bonjour.Contract.LiveFixture do
     %{backend_state: %{handles: handles, server: bonjour_server}} = :sys.get_state(zc)
     %{mux: mux} = :sys.get_state(bonjour_server)
     max(map_size(handles), map_size(mux.operations) + map_size(mux.records))
+  end
+
+  @impl Zeroconf.Contract.LiveFixture
+  def baseline_monitor_pids(zc) do
+    %{backend_state: %{server: bonjour_server}} = :sys.get_state(zc)
+    [bonjour_server]
   end
 end
