@@ -77,7 +77,7 @@ defmodule Zeroconf.Bonjour do
   @default_reconfirm_timeout 4_000
   @default_resolve_timeout 5_000
   @resolve_more_coming_grace_ms 100
-  @resolve_deadline_margin_ms 50
+  @resolve_deadline_margin_ms 40
   @default_ttl 120
   @zero_context <<0, 0, 0, 0, 0, 0, 0, 0>>
   @service_types_regtype "_services._dns-sd._udp"
@@ -800,7 +800,7 @@ defmodule Zeroconf.Bonjour do
     cancel_timer_safe(old_timer)
 
     if more_coming?(reply.flags) do
-      schedule_or_complete_resolve(ref, entry, instance, reply, state)
+      schedule_resolve_grace(ref, entry, reply, state)
     else
       complete_resolve_service(ref, instance, reply, state)
     end
@@ -878,26 +878,21 @@ defmodule Zeroconf.Bonjour do
     {:ok, [], state}
   end
 
-  defp schedule_or_complete_resolve(ref, %{deadline: deadline} = entry, instance, reply, state) do
-    case resolve_grace_ms(deadline) do
-      0 ->
-        complete_resolve_service(ref, instance, reply, state)
+  defp schedule_resolve_grace(ref, %{deadline: deadline} = entry, reply, state) do
+    grace_ms = resolve_grace_ms(deadline)
+    grace_timer_id = make_ref()
 
-      grace_ms ->
-        grace_timer_id = make_ref()
+    new_timer =
+      Process.send_after(self(), {:bonjour_resolve_grace, ref, grace_timer_id}, grace_ms)
 
-        new_timer =
-          Process.send_after(self(), {:bonjour_resolve_grace, ref, grace_timer_id}, grace_ms)
+    updated_entry = %{
+      entry
+      | latest: reply,
+        grace_timer: new_timer,
+        grace_timer_id: grace_timer_id
+    }
 
-        updated_entry = %{
-          entry
-          | latest: reply,
-            grace_timer: new_timer,
-            grace_timer_id: grace_timer_id
-        }
-
-        {:ok, [], %{state | pending: Map.put(state.pending, ref, updated_entry)}}
-    end
+    {:ok, [], %{state | pending: Map.put(state.pending, ref, updated_entry)}}
   end
 
   defp complete_resolve_service(ref, instance, reply, state) do

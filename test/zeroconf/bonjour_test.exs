@@ -1925,34 +1925,108 @@ defmodule Zeroconf.BonjourTest do
                Frame.decode_frame(cancel_res)
     end
 
-    test "short resolve_service deadlines (< 100ms) return buffered MoreComing service before timeout" do
-      {zc, transport} = start_zeroconf_bonjour()
+    test "short resolve_service deadlines clamp MoreComing grace timer and preserve same-read bursts" do
       inst = %Instance{name: "Short", type: "_ipp._tcp", domain: "local", interface_index: 4}
+      dummy_server = spawn(fn -> Process.sleep(:infinity) end)
 
-      for timeout_ms <- [60, 90] do
+      reply1 = %{
+        flags: Frame.flag_more_coming(),
+        interface_index: 4,
+        error: 0,
+        fullname: "Short._ipp._tcp.local.",
+        target: "short.local.",
+        port: 631,
+        txt_record: <<5, "ver=1">>
+      }
+
+      reply2 = %{reply1 | flags: 0, txt_record: <<5, "ver=2">>}
+
+      # 1. Deterministic callback-level test: now + 10 ms schedules a 0 ms timer (does NOT
+      # complete synchronously), so a second reply from the same transport read supersedes ver=1.
+      ref1 = make_ref()
+      now = System.monotonic_time(:millisecond)
+
+      state1 = %Zeroconf.Bonjour{
+        server: dummy_server,
+        pending: %{
+          ref1 => %{
+            kind: :resolve_service,
+            instance: inst,
+            deadline: now + 10,
+            latest: nil,
+            grace_timer: nil,
+            grace_timer_id: nil
+          }
+        }
+      }
+
+      assert {:ok, [], state1_after_first} =
+               Zeroconf.Bonjour.handle_info({:bonjour, ref1, {:resolve_reply, reply1}}, state1)
+
+      assert %{grace_timer: t1, grace_timer_id: tid1} = state1_after_first.pending[ref1]
+      assert is_reference(t1)
+      assert is_reference(tid1)
+
+      # Second frame in the same burst arrives before the 0 ms grace timer runs -> ver=2 wins.
+      assert {:ok, [{:pending_reply, ^ref1, {:value, %Service{txt: [{"ver", "2"}], port: 631}}}],
+              state1_done} =
+               Zeroconf.Bonjour.handle_info(
+                 {:bonjour, ref1, {:resolve_reply, reply2}},
+                 state1_after_first
+               )
+
+      assert state1_done.pending == %{}
+
+      assert {:ok, [], ^state1_done} =
+               Zeroconf.Bonjour.handle_info({:bonjour_resolve_grace, ref1, tid1}, state1_done)
+
+      # 2. Deterministic callback-level test: now + 80 ms clamps grace wait below 100 ms (~40 ms),
+      # and firing that timer completes with the buffered MoreComing service.
+      ref2 = make_ref()
+
+      state2 = %Zeroconf.Bonjour{
+        server: dummy_server,
+        pending: %{
+          ref2 => %{
+            kind: :resolve_service,
+            instance: inst,
+            deadline: System.monotonic_time(:millisecond) + 80,
+            latest: nil,
+            grace_timer: nil,
+            grace_timer_id: nil
+          }
+        }
+      }
+
+      assert {:ok, [], state2_after} =
+               Zeroconf.Bonjour.handle_info({:bonjour, ref2, {:resolve_reply, reply1}}, state2)
+
+      assert %{grace_timer: t2, grace_timer_id: tid2} = state2_after.pending[ref2]
+      remaining_timer = Process.read_timer(t2)
+      assert remaining_timer == false or remaining_timer <= 45
+
+      assert {:ok, [{:pending_reply, ^ref2, {:value, %Service{txt: [{"ver", "1"}], port: 631}}}],
+              state2_done} =
+               Zeroconf.Bonjour.handle_info({:bonjour_resolve_grace, ref2, tid2}, state2_after)
+
+      assert state2_done.pending == %{}
+      Process.exit(dummy_server, :kill)
+
+      # 3. End-to-end: two-frame burst in one transport read at timeout: 50 and 90 returns ver=2,
+      # and a single MoreComing reply at timeout: 90 returns ver=1 before core's deadline.
+      {zc, transport} = start_zeroconf_bonjour()
+
+      for timeout_ms <- [50, 90] do
         task = Task.async(fn -> Zeroconf.resolve_service(zc, inst, timeout: timeout_ms) end)
 
         {:ok, res_wire} = FakeTransport.peer_recv(transport, 1)
         {:ok, %Header{op: 7, client_context: ctx}, {:resolve, _}} = Frame.decode_frame(res_wire)
 
-        {:ok, reply} =
-          Frame.encode_reply(
-            {:resolve_reply,
-             %{
-               flags: Frame.flag_more_coming(),
-               interface_index: 4,
-               error: 0,
-               fullname: "Short._ipp._tcp.local.",
-               target: "short.local.",
-               port: 631,
-               txt_record: <<5, "ver=1">>
-             }},
-            ctx
-          )
+        {:ok, f1} = Frame.encode_reply({:resolve_reply, reply1}, ctx)
+        {:ok, f2} = Frame.encode_reply({:resolve_reply, reply2}, ctx)
+        :ok = FakeTransport.peer_send(transport, 1, f1 <> f2)
 
-        :ok = FakeTransport.peer_send(transport, 1, reply)
-
-        assert {:ok, %Service{txt: [{"ver", "1"}], port: 631, interface_index: 4}} =
+        assert {:ok, %Service{txt: [{"ver", "2"}], port: 631, interface_index: 4}} =
                  Task.await(task, 2_000)
 
         {:ok, cancel_res} = FakeTransport.peer_recv(transport, 1)
@@ -1960,6 +2034,21 @@ defmodule Zeroconf.BonjourTest do
         assert {:ok, %Header{op: 63, client_context: ^ctx}, :cancel} =
                  Frame.decode_frame(cancel_res)
       end
+
+      single_task = Task.async(fn -> Zeroconf.resolve_service(zc, inst, timeout: 90) end)
+
+      {:ok, res_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 7, client_context: ctx}, {:resolve, _}} = Frame.decode_frame(res_wire)
+      {:ok, f_only} = Frame.encode_reply({:resolve_reply, reply1}, ctx)
+      :ok = FakeTransport.peer_send(transport, 1, f_only)
+
+      assert {:ok, %Service{txt: [{"ver", "1"}], port: 631, interface_index: 4}} =
+               Task.await(single_task, 2_000)
+
+      {:ok, cancel_res} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx}, :cancel} =
+               Frame.decode_frame(cancel_res)
     end
 
     test "queued resolve_service honors core's pre-queue deadline for MoreComing grace timer" do
