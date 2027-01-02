@@ -96,7 +96,7 @@ defmodule Zeroconf.Bonjour do
   ]
 
   @type handle_kind ::
-          :service
+          {:service, Service.t()}
           | :record
           | :browse_services
           | :browse_service_types
@@ -299,8 +299,8 @@ defmodule Zeroconf.Bonjour do
   @impl Zeroconf.Backend
   def update_service_txt(handle, txt, %__MODULE__{} = state) do
     case Map.fetch(state.handles, handle) do
-      {:ok, :service} ->
-        encode_and_update_service_txt(handle, txt, state)
+      {:ok, {:service, %Service{} = service}} ->
+        encode_and_update_service_txt(handle, service, txt, state)
 
       {:ok, _other_kind} ->
         {:error, Error.new(:invalid_state, :not_a_service), state}
@@ -310,17 +310,21 @@ defmodule Zeroconf.Bonjour do
     end
   end
 
-  defp encode_and_update_service_txt(handle, txt, state) do
+  defp encode_and_update_service_txt(handle, service, txt, state) do
     case Txt.encode(txt) do
-      {:ok, txt_wire} -> send_service_txt_update(handle, txt_wire, state)
+      {:ok, txt_wire} -> send_service_txt_update(handle, service, txt, txt_wire, state)
       {:error, %Error{} = err} -> {:error, err, state}
     end
   end
 
-  defp send_service_txt_update(handle, txt_wire, state) do
+  defp send_service_txt_update(handle, service, txt, txt_wire, state) do
     case safe_call(fn -> Server.update_service_txt(state.server, handle, txt_wire, 0) end) do
-      :ok -> {:ok, state}
-      {:error, reason} -> {:error, to_error(reason), state}
+      :ok ->
+        updated_service = %{service | txt: txt}
+        {:ok, %{state | handles: Map.put(state.handles, handle, {:service, updated_service})}}
+
+      {:error, reason} ->
+        {:error, to_error(reason), state}
     end
   end
 
@@ -769,6 +773,16 @@ defmodule Zeroconf.Bonjour do
     end
   end
 
+  defp handle_active_bonjour(ref, {:reg_service_reply, %{error: 0} = reply}, state) do
+    case Map.fetch(state.handles, ref) do
+      {:ok, {:service, %Service{} = service}} ->
+        handle_service_rename_reply(ref, service, reply, state)
+
+      _other ->
+        {:ok, [], state}
+    end
+  end
+
   defp handle_active_bonjour(ref, payload, state) do
     case Map.fetch(state.handles, ref) do
       {:ok, kind} ->
@@ -778,6 +792,38 @@ defmodule Zeroconf.Bonjour do
       :error ->
         {:ok, [], state}
     end
+  end
+
+  defp handle_service_rename_reply(ref, %Service{} = service, reply, state) do
+    if add_flag?(reply.flags) do
+      # mDNSResponder sets interfaceIndex = 0 in reg_service_reply_op even
+      # when the registration was scoped to a specific interface.
+      confirmed_ifi =
+        if reply.interface_index == 0, do: service.interface_index, else: reply.interface_index
+
+      updated_service = %{
+        service
+        | name: reply.name,
+          type: trim_trailing_dot(reply.regtype),
+          domain: trim_trailing_dot(reply.domain),
+          interface_index: confirmed_ifi
+      }
+
+      if service_identity_changed?(service, updated_service) do
+        next_state = %{state | handles: Map.put(state.handles, ref, {:service, updated_service})}
+        {:ok, [{:event, ref, {:service_renamed, updated_service}}], next_state}
+      else
+        {:ok, [], state}
+      end
+    else
+      {:ok, [], state}
+    end
+  end
+
+  defp service_identity_changed?(%Service{} = old_svc, %Service{} = new_svc) do
+    new_svc.name != old_svc.name or
+      new_svc.domain != old_svc.domain or
+      new_svc.type != old_svc.type
   end
 
   defp handle_pending_bonjour(
@@ -809,7 +855,7 @@ defmodule Zeroconf.Bonjour do
     next_state = %{
       state
       | pending: Map.delete(state.pending, ref),
-        handles: Map.put(state.handles, ref, :service)
+        handles: Map.put(state.handles, ref, {:service, service})
     }
 
     {:ok, [{:pending_reply, ref, {:service_registered, ref, service}}], next_state}

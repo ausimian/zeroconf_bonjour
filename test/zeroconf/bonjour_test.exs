@@ -185,6 +185,261 @@ defmodule Zeroconf.BonjourTest do
       assert {:ok, _ref, %Service{name: "Dup (2)"}} = Task.await(t2, 2_000)
     end
 
+    test "late post-establishment rename with auto_rename: true emits :service_renamed and keeps ref usable" do
+      {zc, transport} = start_zeroconf_bonjour()
+      bonjour_server = :sys.get_state(zc).backend_state.server
+      owner = self()
+
+      reg_task =
+        Task.async(fn ->
+          Zeroconf.register_service(zc,
+            name: "Svc",
+            type: "_http._tcp",
+            port: 4000,
+            txt: [{"ver", "1"}],
+            subtypes: ["_admin", "_v2"],
+            domain: "local",
+            host: "myhost.local.",
+            interface_index: 4,
+            auto_rename: true,
+            owner: owner
+          )
+        end)
+
+      {:ok, reg_wire} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, %Header{op: 5, client_context: ctx}, {:reg_service, req}} =
+        Frame.decode_frame(reg_wire)
+
+      assert Bitwise.band(req.flags, Frame.flag_no_auto_rename()) == 0
+
+      {:ok, initial_ok} =
+        Frame.encode_reply(
+          {:reg_service_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 0,
+             error: 0,
+             name: "Svc",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, initial_ok)
+
+      assert {:ok, ref,
+              %Service{
+                name: "Svc",
+                type: "_http._tcp",
+                domain: "local",
+                port: 4000,
+                txt: [{"ver", "1"}],
+                subtypes: ["_admin", "_v2"],
+                host: "myhost.local",
+                interface_index: 4
+              }} = Task.await(reg_task, 2_000)
+
+      # Update TXT before a late rename so the renamed event reflects the latest TXT.
+      assert :ok = Zeroconf.update_service_txt(zc, ref, [{"ver", "2"}, "tls"])
+      {:ok, upd_wire1} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 11, client_context: ^ctx, reg_index: 0xFFFF_FFFF},
+              {:update_record, %{rdata: <<5, "ver=2", 3, "tls">>}}} =
+               Frame.decode_frame(upd_wire1)
+
+      # Duplicate confirmation with the exact same identity does not emit :service_renamed.
+      :ok = FakeTransport.peer_send(transport, 1, initial_ok)
+      refute_receive {^ref, _}, 50
+
+      # Deregistration notice (flags: 0) before the new add does not emit :service_renamed.
+      {:ok, remove_old} =
+        Frame.encode_reply(
+          {:reg_service_reply,
+           %{
+             flags: 0,
+             interface_index: 0,
+             error: 0,
+             name: "Svc",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, remove_old)
+      refute_receive {^ref, _}, 50
+
+      # Subsequent confirmed add with new name emits {:service_renamed, updated_service}.
+      {:ok, rename1} =
+        Frame.encode_reply(
+          {:reg_service_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 0,
+             error: 0,
+             name: "Svc (2)",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, rename1)
+
+      assert_receive {^ref,
+                      {:service_renamed,
+                       %Service{
+                         name: "Svc (2)",
+                         type: "_http._tcp",
+                         domain: "local",
+                         port: 4000,
+                         txt: [{"ver", "2"}, "tls"],
+                         subtypes: ["_admin", "_v2"],
+                         host: "myhost.local",
+                         interface_index: 4
+                       }}},
+                     2_000
+
+      # Duplicate confirmation for the new name is also suppressed.
+      :ok = FakeTransport.peer_send(transport, 1, rename1)
+      refute_receive {^ref, _}, 50
+
+      # Original ref remains usable for TXT updates and subsequent late renames.
+      assert :ok = Zeroconf.update_service_txt(zc, ref, [{"ver", "3"}])
+      {:ok, upd_wire2} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 11, client_context: ^ctx, reg_index: 0xFFFF_FFFF},
+              {:update_record, %{rdata: <<5, "ver=3">>}}} = Frame.decode_frame(upd_wire2)
+
+      {:ok, remove_v2} =
+        Frame.encode_reply(
+          {:reg_service_reply,
+           %{
+             flags: 0,
+             interface_index: 0,
+             error: 0,
+             name: "Svc (2)",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx
+        )
+
+      {:ok, rename2} =
+        Frame.encode_reply(
+          {:reg_service_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 0,
+             error: 0,
+             name: "Svc (3)",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, remove_v2 <> rename2)
+
+      assert_receive {^ref,
+                      {:service_renamed,
+                       %Service{
+                         name: "Svc (3)",
+                         type: "_http._tcp",
+                         domain: "local",
+                         port: 4000,
+                         txt: [{"ver", "3"}],
+                         subtypes: ["_admin", "_v2"],
+                         host: "myhost.local",
+                         interface_index: 4
+                       }}},
+                     2_000
+
+      refute_receive {^ref, _}, 50
+
+      # Original ref remains cleanly cancellable.
+      assert :ok = Zeroconf.cancel(zc, ref)
+      {:ok, cancel_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx}, :cancel} =
+               Frame.decode_frame(cancel_wire)
+
+      assert {:error, :not_found} = Zeroconf.cancel(zc, ref)
+      assert_all_layers_clean!(zc, bonjour_server, owner)
+    end
+
+    test "late post-establishment collision retires active service handle and releases owner monitor" do
+      {zc, transport} = start_zeroconf_bonjour()
+      bonjour_server = :sys.get_state(zc).backend_state.server
+      parent = self()
+      owner = spawn_link(fn -> forward_zeroconf_loop(parent, :late_conflict_owner) end)
+
+      reg_task =
+        Task.async(fn ->
+          Zeroconf.register_service(zc,
+            name: "NoRenameSvc",
+            type: "_http._tcp",
+            port: 4000,
+            owner: owner
+          )
+        end)
+
+      {:ok, reg_wire} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, %Header{op: 5, client_context: ctx}, {:reg_service, req}} =
+        Frame.decode_frame(reg_wire)
+
+      assert Bitwise.band(req.flags, Frame.flag_no_auto_rename()) != 0
+
+      {:ok, initial_ok} =
+        Frame.encode_reply(
+          {:reg_service_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 0,
+             error: 0,
+             name: "NoRenameSvc",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, initial_ok)
+      assert {:ok, ref, %Service{name: "NoRenameSvc"}} = Task.await(reg_task, 2_000)
+      assert owner_monitored?(zc, owner)
+
+      {:ok, conflict} =
+        Frame.encode_reply(
+          {:reg_service_reply,
+           %{
+             flags: 0,
+             interface_index: 0,
+             error: Frame.err_name_conflict(),
+             name: "NoRenameSvc",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, conflict)
+      {:ok, cancel_wire} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx}, :cancel} =
+               Frame.decode_frame(cancel_wire)
+
+      assert_receive {:forwarded, :late_conflict_owner,
+                      {^ref, {:error, %Error{reason: :collision}}}},
+                     2_000
+
+      assert {:error, :not_found} = Zeroconf.cancel(zc, ref)
+      assert {:error, :not_found} = Zeroconf.update_service_txt(zc, ref, [{"k", "v"}])
+      assert_all_layers_clean!(zc, bonjour_server, owner)
+    end
+
     test "register_alias publishes A/AAAA via reg_record, enforces local Unique collision, and supports update_record" do
       {zc, transport} = start_zeroconf_bonjour()
       owner = self()
@@ -2947,7 +3202,10 @@ defmodule Zeroconf.BonjourTest do
       callback_state = %Zeroconf.Bonjour{
         server: fake_srv,
         server_mon: fake_mon,
-        handles: %{h1 => :browse_services, h2 => :service},
+        handles: %{
+          h1 => :browse_services,
+          h2 => {:service, %Service{name: "Svc", type: "_http._tcp", port: 80}}
+        },
         pending: %{}
       }
 
