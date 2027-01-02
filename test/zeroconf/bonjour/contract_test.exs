@@ -305,5 +305,120 @@ defmodule Zeroconf.Bonjour.ContractTest do
       assert Process.alive?(ctx.daemon)
       Helpers.assert_clean_state(FakeFixture, ctx)
     end
+
+    @tag :capture_log
+    test "update_record error scripts are scoped to connection and do not leak across restart" do
+      {:ok, ctx} = FakeFixture.start_server(supervised: true)
+      on_exit(fn -> FakeFixture.stop_server(ctx) end)
+
+      rec1 = %Record{name: "r1.local", type: :txt, class: :in, rdata: <<3, "a=1">>, ttl: 120}
+      assert {:ok, ref1} = Zeroconf.register_record(ctx.zc, rec1)
+      :ok = FakeFixture.script_update_record_error(ctx, ref1, :daemon_error)
+
+      :ok = FakeFixture.disconnect(ctx, :connection_lost)
+      assert_receive {^ref1, {:error, %Error{reason: :disconnected}}}, 1_000
+
+      Helpers.wait_until(fn ->
+        case Supervisor.which_children(ctx.supervisor) do
+          [{_, pid, :worker, _}] when is_pid(pid) and pid != ctx.zc -> Process.alive?(pid)
+          _other -> false
+        end
+      end)
+
+      [{_, new_zc, :worker, _}] = Supervisor.which_children(ctx.supervisor)
+      rec2 = %Record{name: "r2.local", type: :txt, class: :in, rdata: <<3, "b=1">>, ttl: 120}
+      assert {:ok, ref2} = Zeroconf.register_record(new_zc, rec2)
+      assert :ok = Zeroconf.update_record(new_zc, ref2, <<3, "b=2">>)
+      refute_receive {^ref2, {:error, _}}, 80
+      assert :ok = Zeroconf.cancel(new_zc, ref2)
+      Helpers.assert_clean_state(FakeFixture, %{ctx | zc: new_zc})
+    end
+
+    @tag :capture_log
+    test "stalled registration and lookup releases after disconnect are dropped even if server is suspended" do
+      Process.flag(:trap_exit, true)
+
+      # 1. Stalled registration released after disconnect while Bonjour.Server is suspended.
+      {:ok, ctx1} = FakeFixture.start_server([])
+      on_exit(fn -> FakeFixture.stop_server(ctx1) end)
+
+      :ok = FakeFixture.script_stalled_register_service(ctx1, "SuspReg", self())
+
+      reg_task =
+        Task.async(fn ->
+          Zeroconf.register_service(ctx1.zc, name: "SuspReg", type: "_http._tcp", port: 4130)
+        end)
+
+      assert_receive {:stalled_registration, reg_token}, 2_000
+      %{backend_state: %{server: bonjour_server1}} = :sys.get_state(ctx1.zc)
+
+      :sys.suspend(bonjour_server1)
+      :ok = FakeFixture.disconnect(ctx1, :connection_lost)
+      :ok = FakeFixture.release_stalled_registration(ctx1, reg_token)
+      :sys.resume(bonjour_server1)
+
+      assert {:error, %Error{reason: :disconnected}} = Task.await(reg_task, 2_000)
+      assert_receive {:EXIT, pid1, {:disconnected, :connection_lost}} when pid1 == ctx1.zc, 1_000
+
+      # 2. Stalled lookup released after disconnect while Bonjour.Server is suspended.
+      {:ok, ctx2} = FakeFixture.start_server([])
+      on_exit(fn -> FakeFixture.stop_server(ctx2) end)
+
+      inst = %Instance{name: "SuspLkp", type: "_http._tcp", domain: "local", interface_index: 2}
+      :ok = FakeFixture.script_stalled_resolve_service(ctx2, inst, self())
+
+      lkp_task =
+        Task.async(fn ->
+          Zeroconf.resolve_service(ctx2.zc, inst, timeout: 2_000)
+        end)
+
+      assert_receive {:stalled_lookup, lkp_token}, 2_000
+      %{backend_state: %{server: bonjour_server2}} = :sys.get_state(ctx2.zc)
+
+      :sys.suspend(bonjour_server2)
+      :ok = FakeFixture.disconnect(ctx2, :connection_lost)
+
+      :ok =
+        FakeFixture.release_stalled_lookup(
+          ctx2,
+          lkp_token,
+          {:ok, %{host: "late.local", port: 8080, txt: [], interface_index: 2}}
+        )
+
+      :sys.resume(bonjour_server2)
+
+      assert {:error, %Error{reason: :disconnected}} = Task.await(lkp_task, 2_000)
+      assert_receive {:EXIT, pid2, {:disconnected, :connection_lost}} when pid2 == ctx2.zc, 1_000
+    end
+
+    test "released stalled registration supports subsequent auto_rename late collision" do
+      {:ok, ctx} = FakeFixture.start_server([])
+      on_exit(fn -> FakeFixture.stop_server(ctx) end)
+
+      :ok = FakeFixture.script_stalled_register_service(ctx, "StalledAuto", self())
+
+      parent = self()
+
+      reg_task =
+        Task.async(fn ->
+          Zeroconf.register_service(ctx.zc,
+            name: "StalledAuto",
+            type: "_http._tcp",
+            port: 4135,
+            auto_rename: true,
+            owner: parent
+          )
+        end)
+
+      assert_receive {:stalled_registration, stall_token}, 2_000
+      :ok = FakeFixture.release_stalled_registration(ctx, stall_token)
+
+      assert {:ok, ref, %Zeroconf.Service{name: "StalledAuto"}} = Task.await(reg_task, 2_000)
+      :ok = FakeFixture.inject_service_late_collision(ctx, ref, true)
+
+      assert_receive {^ref, {:service_renamed, %Zeroconf.Service{name: "StalledAuto (2)"}}}, 1_000
+      assert :ok = Zeroconf.cancel(ctx.zc, ref)
+      Helpers.assert_clean_state(FakeFixture, ctx)
+    end
   end
 end

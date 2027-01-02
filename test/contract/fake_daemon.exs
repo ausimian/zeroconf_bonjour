@@ -210,7 +210,10 @@ defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
         _from,
         state
       ) do
-    send_resolve_response(state.transport, conn_id, ctx, req, {:ok, response})
+    if active_main_conn?(state, conn_id) do
+      send_resolve_response(state.transport, conn_id, ctx, req, {:ok, response})
+    end
+
     {:reply, :ok, state}
   end
 
@@ -219,32 +222,40 @@ defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
         _from,
         state
       ) do
-    if Map.has_key?(state.deframers, conn_id) do
-      base_type = req.regtype |> String.split(",", parts: 2) |> hd() |> ensure_dot()
-      domain = ensure_dot(req.domain)
-      send_reg_service_ok(state.transport, conn_id, ctx, req.name, base_type, domain)
-    end
+    next_state =
+      if active_main_conn?(state, conn_id) do
+        base_type = req.regtype |> String.split(",", parts: 2) |> hd() |> ensure_dot()
+        domain = ensure_dot(req.domain)
+        send_reg_service_ok(state.transport, conn_id, ctx, req.name, base_type, domain)
+        put_service_meta(state, ctx, req.name, base_type, domain, 1)
+      else
+        state
+      end
 
-    {:reply, :ok, state}
+    {:reply, :ok, next_state}
   end
 
   def handle_call({:disconnect, reason}, _from, state) do
-    if is_integer(state.main_conn_id) do
+    old_conn_id = state.main_conn_id
+
+    if is_integer(old_conn_id) do
       if reason == :closed do
-        FakeTransport.peer_close(state.transport, state.main_conn_id)
+        FakeTransport.peer_close(state.transport, old_conn_id)
       else
-        FakeTransport.peer_error(state.transport, state.main_conn_id, reason)
+        FakeTransport.peer_error(state.transport, old_conn_id, reason)
       end
     end
 
-    next = %{
-      state
-      | main_conn_id: nil,
-        active_ops: %{},
-        active_records: %{},
-        record_ctx_to_index: %{},
-        service_meta: %{}
-    }
+    next =
+      %{
+        state
+        | main_conn_id: nil,
+          active_ops: %{},
+          active_records: %{},
+          record_ctx_to_index: %{},
+          service_meta: %{}
+      }
+      |> drop_conn_scripts(old_conn_id)
 
     {:reply, :ok, next}
   end
@@ -259,6 +270,7 @@ defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
     next =
       state
       |> drop_conn_ops(conn_id)
+      |> drop_conn_scripts(conn_id)
       |> Map.update!(:deframers, &Map.delete(&1, conn_id))
       |> maybe_clear_main_conn(conn_id)
 
@@ -343,7 +355,7 @@ defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
          {:update_record, _req},
          state
        ) do
-    case pop_script(state, {:update_record_error, reg_index}) do
+    case pop_script(state, {:update_record_error, conn_id, reg_index}) do
       {{:ok, _reason}, next_state} ->
         send_async_error(state.transport, conn_id, update_ctx, @err_unknown)
         next_state
@@ -919,6 +931,23 @@ defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
       true ->
         :error
     end
+  end
+
+  defp active_main_conn?(state, conn_id) do
+    is_integer(conn_id) and conn_id == state.main_conn_id and
+      Map.has_key?(state.deframers, conn_id)
+  end
+
+  defp drop_conn_scripts(state, nil), do: state
+
+  defp drop_conn_scripts(state, conn_id) do
+    next_scripts =
+      Map.reject(state.scripts, fn
+        {{:update_record_error, ^conn_id, _reg_index}, _val} -> true
+        _other -> false
+      end)
+
+    %{state | scripts: next_scripts}
   end
 
   defp maybe_clear_main_conn(%{main_conn_id: conn_id} = state, conn_id),

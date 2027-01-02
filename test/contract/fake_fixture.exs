@@ -174,8 +174,9 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
 
   @impl Zeroconf.Contract.Fixture
   def script_update_record_error(%{zc: zc, daemon: daemon}, ref, reason) do
+    conn_id = FakeDaemon.main_conn_id(daemon)
     reg_index = lookup_record_index!(zc, ref)
-    FakeDaemon.put_script(daemon, {:update_record_error, reg_index}, reason)
+    FakeDaemon.put_script(daemon, {:update_record_error, conn_id, reg_index}, reason)
   end
 
   @impl Zeroconf.Contract.Fixture
