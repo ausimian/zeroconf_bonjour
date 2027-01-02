@@ -77,7 +77,7 @@ defmodule Zeroconf.Bonjour do
   @default_reconfirm_timeout 4_000
   @default_resolve_timeout 5_000
   @resolve_more_coming_grace_ms 100
-  @resolve_deadline_margin_ms 25
+  @resolve_deadline_margin_ms 50
   @default_ttl 120
   @zero_context <<0, 0, 0, 0, 0, 0, 0, 0>>
   @service_types_regtype "_services._dns-sd._udp"
@@ -793,32 +793,16 @@ defmodule Zeroconf.Bonjour do
 
   defp handle_pending_bonjour(
          ref,
-         %{kind: :resolve_service, instance: instance, deadline: deadline, grace_timer: old_timer} =
-           entry,
+         %{kind: :resolve_service, instance: instance, grace_timer: old_timer} = entry,
          {:resolve_reply, reply},
          state
        ) do
     cancel_timer_safe(old_timer)
 
     if more_coming?(reply.flags) do
-      grace_timer_id = make_ref()
-      grace_ms = resolve_grace_ms(deadline)
-
-      new_timer =
-        Process.send_after(self(), {:bonjour_resolve_grace, ref, grace_timer_id}, grace_ms)
-
-      updated_entry = %{
-        entry
-        | latest: reply,
-          grace_timer: new_timer,
-          grace_timer_id: grace_timer_id
-      }
-
-      {:ok, [], %{state | pending: Map.put(state.pending, ref, updated_entry)}}
+      schedule_or_complete_resolve(ref, entry, instance, reply, state)
     else
-      safe_cancel_async(state.server, ref)
-      result = build_resolved_service(instance, reply)
-      {:ok, [{:pending_reply, ref, result}], %{state | pending: Map.delete(state.pending, ref)}}
+      complete_resolve_service(ref, instance, reply, state)
     end
   end
 
@@ -892,6 +876,34 @@ defmodule Zeroconf.Bonjour do
 
   defp handle_pending_bonjour(_ref, _entry, _other, state) do
     {:ok, [], state}
+  end
+
+  defp schedule_or_complete_resolve(ref, %{deadline: deadline} = entry, instance, reply, state) do
+    case resolve_grace_ms(deadline) do
+      0 ->
+        complete_resolve_service(ref, instance, reply, state)
+
+      grace_ms ->
+        grace_timer_id = make_ref()
+
+        new_timer =
+          Process.send_after(self(), {:bonjour_resolve_grace, ref, grace_timer_id}, grace_ms)
+
+        updated_entry = %{
+          entry
+          | latest: reply,
+            grace_timer: new_timer,
+            grace_timer_id: grace_timer_id
+        }
+
+        {:ok, [], %{state | pending: Map.put(state.pending, ref, updated_entry)}}
+    end
+  end
+
+  defp complete_resolve_service(ref, instance, reply, state) do
+    safe_cancel_async(state.server, ref)
+    result = build_resolved_service(instance, reply)
+    {:ok, [{:pending_reply, ref, result}], %{state | pending: Map.delete(state.pending, ref)}}
   end
 
   defp build_resolved_service(instance, reply) do

@@ -1929,7 +1929,7 @@ defmodule Zeroconf.BonjourTest do
       {zc, transport} = start_zeroconf_bonjour()
       inst = %Instance{name: "Short", type: "_ipp._tcp", domain: "local", interface_index: 4}
 
-      for timeout_ms <- [75, 90] do
+      for timeout_ms <- [60, 90] do
         task = Task.async(fn -> Zeroconf.resolve_service(zc, inst, timeout: timeout_ms) end)
 
         {:ok, res_wire} = FakeTransport.peer_recv(transport, 1)
@@ -1966,13 +1966,13 @@ defmodule Zeroconf.BonjourTest do
       {zc, transport} = start_zeroconf_bonjour()
       inst = %Instance{name: "Queued", type: "_ipp._tcp", domain: "local", interface_index: 4}
 
-      # Simulate 115 ms of mailbox queueing inside Zeroconf.Server on a 190 ms deadline so
-      # remaining time (~75 ms) is below the 100 ms MoreComing grace wait. Ignoring core's
-      # pre-queue deadline would wait the full 100 ms (~215 ms total) and fail with :timeout.
+      # Simulate 150 ms of mailbox queueing inside Zeroconf.Server on a 240 ms deadline so
+      # remaining time (~90 ms) is below the 100 ms MoreComing grace wait. Ignoring core's
+      # pre-queue deadline would wait the full 100 ms (~250 ms total) and fail with :timeout.
       :sys.suspend(zc)
-      task = Task.async(fn -> Zeroconf.resolve_service(zc, inst, timeout: 190) end)
+      task = Task.async(fn -> Zeroconf.resolve_service(zc, inst, timeout: 240) end)
       wait_for_queued_message(zc, 40)
-      Process.sleep(115)
+      Process.sleep(150)
       :sys.resume(zc)
 
       {:ok, res_wire} = FakeTransport.peer_recv(transport, 1)
