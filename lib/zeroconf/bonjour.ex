@@ -38,7 +38,7 @@ defmodule Zeroconf.Bonjour do
 
   Because `mDNSResponder` sends no reply when an `IPC_FLAGS_NOERRSD` update
   succeeds, any daemon rejection arrives asynchronously as
-  `{:zeroconf, ref, {:error, %Zeroconf.Error{}}}` to the handle's `:owner`
+  `{ref, {:error, %Zeroconf.Error{}}}` to the handle's `:owner`
   process while keeping the underlying registration active. All records
   published through `Zeroconf.Bonjour` (`register_record/3`,
   `register_alias/4`) are standalone `reg_record` handles, for which
@@ -293,7 +293,7 @@ defmodule Zeroconf.Bonjour do
   Returns `{:ok, state}` once the `update_record_request` frame has been
   encoded and written to `mDNSResponder`. Successful updates receive no daemon
   reply; daemon rejections arrive asynchronously as
-  `{:zeroconf, ref, {:error, %Zeroconf.Error{}}}` to the handle owner.
+  `{ref, {:error, %Zeroconf.Error{}}}` to the handle owner.
   """
   @impl Zeroconf.Backend
   def update_service_txt(handle, txt, %__MODULE__{} = state) do
@@ -379,7 +379,7 @@ defmodule Zeroconf.Bonjour do
   Returns `{:ok, state}` once the `update_record_request` frame has been
   encoded and written to `mDNSResponder`, not after daemon confirmation.
   Successful updates receive no daemon reply; daemon rejections arrive
-  asynchronously as `{:zeroconf, ref, {:error, %Zeroconf.Error{}}}` to the
+  asynchronously as `{ref, {:error, %Zeroconf.Error{}}}` to the
   handle owner via a stable per-record update context bounded to O(1)
   bookkeeping per active updated record.
   """

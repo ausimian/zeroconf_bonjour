@@ -337,12 +337,10 @@ defmodule Zeroconf.BonjourTest do
 
       :ok = FakeTransport.peer_send(transport, 1, err2 <> err1)
 
-      assert_receive {:zeroconf, ^ref,
-                      {:error, %Error{reason: :daemon_error, detail: first_detail}}},
+      assert_receive {^ref, {:error, %Error{reason: :daemon_error, detail: first_detail}}},
                      2_000
 
-      assert_receive {:zeroconf, ^ref,
-                      {:error, %Error{reason: :daemon_error, detail: second_detail}}},
+      assert_receive {^ref, {:error, %Error{reason: :daemon_error, detail: second_detail}}},
                      2_000
 
       assert [first_detail, second_detail] == [:no_memory, :bad_param]
@@ -441,24 +439,21 @@ defmodule Zeroconf.BonjourTest do
       :ok = FakeTransport.peer_send(transport, 1, e2 <> e1b <> e1a)
 
       assert_receive {:forwarded, :owner2,
-                      {:zeroconf, ^ref2,
-                       {:error, %Error{reason: :daemon_error, detail: :bad_param}}}},
+                      {^ref2, {:error, %Error{reason: :daemon_error, detail: :bad_param}}}},
                      2_000
 
       assert_receive {:forwarded, :owner1,
-                      {:zeroconf, ^ref1,
-                       {:error, %Error{reason: :daemon_error, detail: first_o1_detail}}}},
+                      {^ref1, {:error, %Error{reason: :daemon_error, detail: first_o1_detail}}}},
                      2_000
 
       assert_receive {:forwarded, :owner1,
-                      {:zeroconf, ^ref1,
-                       {:error, %Error{reason: :daemon_error, detail: second_o1_detail}}}},
+                      {^ref1, {:error, %Error{reason: :daemon_error, detail: second_o1_detail}}}},
                      2_000
 
       assert [first_o1_detail, second_o1_detail] == [:no_memory, :bad_flags]
 
-      refute_receive {:forwarded, :owner1, {:zeroconf, ^ref2, _}}, 50
-      refute_receive {:forwarded, :owner2, {:zeroconf, ^ref1, _}}, 50
+      refute_receive {:forwarded, :owner1, {^ref2, _}}, 50
+      refute_receive {:forwarded, :owner2, {^ref1, _}}, 50
 
       # Cancel ref1, then deliver a late error for ref1's update context: never routed.
       assert :ok = Zeroconf.cancel(zc, ref1)
@@ -473,19 +468,17 @@ defmodule Zeroconf.BonjourTest do
       :ok = FakeTransport.peer_send(transport, 1, late_e1 <> e2)
 
       assert_receive {:forwarded, :owner2,
-                      {:zeroconf, ^ref2,
-                       {:error, %Error{reason: :daemon_error, detail: :bad_param}}}},
+                      {^ref2, {:error, %Error{reason: :daemon_error, detail: :bad_param}}}},
                      2_000
 
       refute_receive {:forwarded, :owner1, _}, 50
-      refute_receive {:forwarded, :owner2, {:zeroconf, ^ref1, _}}, 50
+      refute_receive {:forwarded, :owner2, {^ref1, _}}, 50
 
       # Disconnect delivers :disconnected only to active owner2, never to cancelled owner1.
       zc_mon = Process.monitor(zc)
       :ok = FakeTransport.peer_close(transport, 1)
 
-      assert_receive {:forwarded, :owner2,
-                      {:zeroconf, ^ref2, {:error, %Error{reason: :disconnected}}}},
+      assert_receive {:forwarded, :owner2, {^ref2, {:error, %Error{reason: :disconnected}}}},
                      2_000
 
       assert_receive {:DOWN, ^zc_mon, :process, ^zc, {:disconnected, :closed}}, 2_000
@@ -575,7 +568,7 @@ defmodule Zeroconf.BonjourTest do
 
       :ok = FakeTransport.peer_send(transport, 1, add1 <> rem1)
 
-      assert_receive {:zeroconf, ^ref,
+      assert_receive {^ref,
                       {:service_added,
                        %Instance{
                          name: "Alpha",
@@ -584,7 +577,7 @@ defmodule Zeroconf.BonjourTest do
                          interface_index: 4
                        }}}
 
-      assert_receive {:zeroconf, ^ref,
+      assert_receive {^ref,
                       {:service_removed,
                        %Instance{
                          name: "Beta",
@@ -593,7 +586,7 @@ defmodule Zeroconf.BonjourTest do
                          interface_index: 4
                        }}}
 
-      assert_receive {:zeroconf, ^ref, :all_for_now}
+      assert_receive {^ref, :all_for_now}
     end
 
     test "browse_service_types uses _services._dns-sd._udp and parses both macOS reply shapes" do
@@ -636,9 +629,9 @@ defmodule Zeroconf.BonjourTest do
 
       :ok = FakeTransport.peer_send(transport, 1, r1 <> r2)
 
-      assert_receive {:zeroconf, ^ref, {:service_type_added, "_http._tcp", "local", 4}}
-      assert_receive {:zeroconf, ^ref, {:service_type_removed, "_ssh._tcp", "local", 4}}
-      assert_receive {:zeroconf, ^ref, :all_for_now}
+      assert_receive {^ref, {:service_type_added, "_http._tcp", "local", 4}}
+      assert_receive {^ref, {:service_type_removed, "_ssh._tcp", "local", 4}}
+      assert_receive {^ref, :all_for_now}
     end
 
     test "browse_domains uses enumeration flags and translates domain events" do
@@ -657,8 +650,132 @@ defmodule Zeroconf.BonjourTest do
         )
 
       :ok = FakeTransport.peer_send(transport, 1, dom)
-      assert_receive {:zeroconf, ^ref, {:domain_added, "local", 0}}
-      assert_receive {:zeroconf, ^ref, :all_for_now}
+      assert_receive {^ref, {:domain_added, "local", 0}}
+      assert_receive {^ref, :all_for_now}
+    end
+
+    test "delivers interleaved {ref, event} messages for concurrent subscriptions in one process" do
+      {zc, transport} = start_zeroconf_bonjour()
+
+      assert {:ok, ref1} = Zeroconf.browse_services(zc, "_http._tcp", domain: "local")
+      {:ok, wire1} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: ctx1}, {:browse, _}} = Frame.decode_frame(wire1)
+
+      assert {:ok, ref2} = Zeroconf.browse_services(zc, "_ssh._tcp", domain: "local")
+      {:ok, wire2} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: ctx2}, {:browse, _}} = Frame.decode_frame(wire2)
+
+      {:ok, http1} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: Bitwise.bor(Frame.flag_add(), Frame.flag_more_coming()),
+             interface_index: 4,
+             error: 0,
+             name: "Web1",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx1
+        )
+
+      {:ok, ssh1} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "Shell1",
+             regtype: "_ssh._tcp.",
+             domain: "local."
+           }},
+          ctx2
+        )
+
+      {:ok, http2} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "Web2",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx1
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, http1 <> ssh1 <> http2)
+
+      events =
+        for _ <- 1..5 do
+          receive do
+            {ref, event} when ref in [ref1, ref2] -> {ref, event}
+          after
+            500 -> flunk("Timed out waiting for interleaved subscription event")
+          end
+        end
+
+      assert [
+               {^ref1, {:service_added, %Instance{name: "Web1", type: "_http._tcp"}}},
+               {^ref2, {:service_added, %Instance{name: "Shell1", type: "_ssh._tcp"}}},
+               {^ref2, :all_for_now},
+               {^ref1, {:service_added, %Instance{name: "Web2", type: "_http._tcp"}}},
+               {^ref1, :all_for_now}
+             ] = events
+
+      legacy_tag = :zeroconf
+      refute_receive {^legacy_tag, _, _}, 30
+
+      # Cancel ref1 only; ref2 continues receiving events while late ref1 replies are dropped.
+      assert :ok = Zeroconf.cancel(zc, ref1)
+      {:ok, cancel1} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx1}, :cancel} =
+               Frame.decode_frame(cancel1)
+
+      {:ok, http3} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "Web3",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx1
+        )
+
+      {:ok, ssh2} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: 0,
+             interface_index: 4,
+             error: 0,
+             name: "Shell1",
+             regtype: "_ssh._tcp.",
+             domain: "local."
+           }},
+          ctx2
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, http3 <> ssh2)
+
+      assert_receive {^ref2, {:service_removed, %Instance{name: "Shell1", type: "_ssh._tcp"}}}
+      assert_receive {^ref2, :all_for_now}
+      refute_receive {^ref1, _}, 30
+      refute_receive {^legacy_tag, _, _}, 30
+
+      assert :ok = Zeroconf.cancel(zc, ref2)
+      {:ok, cancel2} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx2}, :cancel} =
+               Frame.decode_frame(cancel2)
     end
   end
 
@@ -1233,8 +1350,8 @@ defmodule Zeroconf.BonjourTest do
       :ok = FakeTransport.peer_close(transport, 1)
 
       # Active watcher receives exactly one :disconnected error event.
-      assert_receive {:zeroconf, ^browse_ref, {:error, %Error{reason: :disconnected}}}, 2_000
-      refute_receive {:zeroconf, ^browse_ref, {:error, _}}, 50
+      assert_receive {^browse_ref, {:error, %Error{reason: :disconnected}}}, 2_000
+      refute_receive {^browse_ref, {:error, _}}, 50
 
       # First Zeroconf.Server incarnation stops with {:disconnected, :closed}.
       assert_receive {:DOWN, ^mon1, :process, ^pid1, {:disconnected, :closed}}, 2_000
@@ -1485,9 +1602,9 @@ defmodule Zeroconf.BonjourTest do
         )
 
       :ok = FakeTransport.peer_send(transport, 1, d1 <> d2 <> d3)
-      assert_receive {:zeroconf, ^dom_ref, {:domain_added, "foo\\.", 0}}
-      assert_receive {:zeroconf, ^dom_ref, {:domain_added, "foo\\.", 0}}
-      assert_receive {:zeroconf, ^dom_ref, {:domain_added, "foo\\\\", 0}}
+      assert_receive {^dom_ref, {:domain_added, "foo\\.", 0}}
+      assert_receive {^dom_ref, {:domain_added, "foo\\.", 0}}
+      assert_receive {^dom_ref, {:domain_added, "foo\\\\", 0}}
     end
 
     test "rejects out-of-range IPv6 tuples, mismatched handle kinds, and classifies local validation errors" do
@@ -1832,7 +1949,7 @@ defmodule Zeroconf.BonjourTest do
 
       :ok = FakeTransport.peer_send(transport, 1, bad_type_wire <> bad_class_wire <> goodbye_wire)
 
-      assert_receive {:zeroconf, ^watch_ref,
+      assert_receive {^watch_ref,
                       {:record_removed,
                        %Record{
                          name: "custom.local",
@@ -1844,8 +1961,8 @@ defmodule Zeroconf.BonjourTest do
                        }}},
                      2_000
 
-      assert_receive {:zeroconf, ^watch_ref, :all_for_now}, 2_000
-      refute_received {:zeroconf, ^watch_ref, _}
+      assert_receive {^watch_ref, :all_for_now}, 2_000
+      refute_received {^watch_ref, _}
       assert :ok = Zeroconf.cancel(zc, watch_ref)
     end
   end
@@ -1862,7 +1979,7 @@ defmodule Zeroconf.BonjourTest do
           send(parent, {:browse_a_started, ref})
 
           receive do
-            {:zeroconf, ^ref, event} -> send(parent, {:browse_a_event, event})
+            {^ref, event} -> send(parent, {:browse_a_event, event})
           end
 
           receive do
@@ -1907,10 +2024,9 @@ defmodule Zeroconf.BonjourTest do
 
       :ok = FakeTransport.peer_send(transport, 1, ssh_reply)
 
-      assert_receive {:zeroconf, ^ref_c,
-                      {:service_added, %Instance{name: "Box", type: "_ssh._tcp"}}}
+      assert_receive {^ref_c, {:service_added, %Instance{name: "Box", type: "_ssh._tcp"}}}
 
-      assert_receive {:zeroconf, ^ref_c, :all_for_now}
+      assert_receive {^ref_c, :all_for_now}
 
       assert :ok = Zeroconf.cancel(zc, ref_c)
       {:ok, cancel_c} = FakeTransport.peer_recv(transport, 1)
@@ -2537,8 +2653,7 @@ defmodule Zeroconf.BonjourTest do
                  Frame.decode_frame(cancel_wire)
 
         assert_receive {:forwarded, :owner,
-                        {:zeroconf, ^ref,
-                         {:error, %Error{reason: :daemon_error, detail: :bad_param}}}},
+                        {^ref, {:error, %Error{reason: :daemon_error, detail: :bad_param}}}},
                        2_000
 
         # Late duplicate error for the retired context is ignored.
@@ -2547,7 +2662,7 @@ defmodule Zeroconf.BonjourTest do
         # Public cancel returns :not_found and emits no wire cancel.
         assert {:error, :not_found} = Zeroconf.cancel(zc, ref)
         assert {:error, :timeout} = FakeTransport.peer_recv(transport, 1, 30)
-        refute_receive {:forwarded, :owner, {:zeroconf, ^ref, _}}, 30
+        refute_receive {:forwarded, :owner, {^ref, _}}, 30
         assert_all_layers_clean!(zc, bonjour_server, owner)
       end
 
@@ -2570,8 +2685,7 @@ defmodule Zeroconf.BonjourTest do
                Frame.decode_frame(wr_cancel)
 
       assert_receive {:forwarded, :owner,
-                      {:zeroconf, ^wr_ref,
-                       {:error, %Error{reason: :daemon_error, detail: :bad_param}}}},
+                      {^wr_ref, {:error, %Error{reason: :daemon_error, detail: :bad_param}}}},
                      2_000
 
       assert {:error, :not_found} = Zeroconf.cancel(zc, wr_ref)
@@ -2597,8 +2711,7 @@ defmodule Zeroconf.BonjourTest do
                Frame.decode_frame(wh_cancel)
 
       assert_receive {:forwarded, :owner,
-                      {:zeroconf, ^wh_ref,
-                       {:error, %Error{reason: :daemon_error, detail: :bad_param}}}},
+                      {^wh_ref, {:error, %Error{reason: :daemon_error, detail: :bad_param}}}},
                      2_000
 
       assert {:error, :not_found} = Zeroconf.cancel(zc, wh_ref)
@@ -2657,8 +2770,7 @@ defmodule Zeroconf.BonjourTest do
       assert {:ok, %Header{op: 63, client_context: ^svc_ctx}, :cancel} =
                Frame.decode_frame(svc_cancel)
 
-      assert_receive {:forwarded, :owner,
-                      {:zeroconf, ^svc_ref, {:error, %Error{reason: :collision}}}},
+      assert_receive {:forwarded, :owner, {^svc_ref, {:error, %Error{reason: :collision}}}},
                      2_000
 
       assert {:error, :not_found} = Zeroconf.cancel(zc, svc_ref)
@@ -2700,8 +2812,7 @@ defmodule Zeroconf.BonjourTest do
 
       :ok = FakeTransport.peer_send(transport, 1, rec_conflict)
 
-      assert_receive {:forwarded, :owner,
-                      {:zeroconf, ^rec_ref, {:error, %Error{reason: :collision}}}},
+      assert_receive {:forwarded, :owner, {^rec_ref, {:error, %Error{reason: :collision}}}},
                      2_000
 
       assert {:error, :not_found} = Zeroconf.cancel(zc, rec_ref)
@@ -2740,8 +2851,7 @@ defmodule Zeroconf.BonjourTest do
                Frame.decode_frame(cancel_fail)
 
       assert_receive {:forwarded, :shared,
-                      {:zeroconf, ^ref_fail,
-                       {:error, %Error{reason: :daemon_error, detail: :bad_param}}}},
+                      {^ref_fail, {:error, %Error{reason: :daemon_error, detail: :bad_param}}}},
                      2_000
 
       assert {:error, :not_found} = Zeroconf.cancel(zc, ref_fail)
@@ -2775,10 +2885,10 @@ defmodule Zeroconf.BonjourTest do
       :ok = FakeTransport.peer_send(transport, 1, reply_ok)
 
       assert_receive {:forwarded, :shared,
-                      {:zeroconf, ^ref_ok, {:service_added, %Instance{name: "StillAlive"}}}},
+                      {^ref_ok, {:service_added, %Instance{name: "StillAlive"}}}},
                      2_000
 
-      assert_receive {:forwarded, :shared, {:zeroconf, ^ref_ok, :all_for_now}}, 2_000
+      assert_receive {:forwarded, :shared, {^ref_ok, :all_for_now}}, 2_000
 
       # Killing the shared owner still triggers automatic cancellation of ref_ok via the retained monitor.
       Process.exit(owner, :kill)
@@ -2844,7 +2954,7 @@ defmodule Zeroconf.BonjourTest do
       send(zc0, {:bonjour, backend_ref0, {:terminal_error, :closed}})
 
       assert_receive {:forwarded, :owner0,
-                      {:zeroconf, ^ref0, {:error, %Error{reason: :disconnected, detail: :closed}}}},
+                      {^ref0, {:error, %Error{reason: :disconnected, detail: :closed}}}},
                      2_000
 
       assert {:error, :not_found} = Zeroconf.cancel(zc0, ref0)
@@ -2871,16 +2981,16 @@ defmodule Zeroconf.BonjourTest do
       :ok = FakeTransport.peer_close(transport1, 1)
 
       assert_receive {:forwarded, :owner1,
-                      {:zeroconf, ^b1, {:error, %Error{reason: :disconnected, detail: :closed}}}},
+                      {^b1, {:error, %Error{reason: :disconnected, detail: :closed}}}},
                      2_000
 
       assert_receive {:forwarded, :owner2,
-                      {:zeroconf, ^b2, {:error, %Error{reason: :disconnected, detail: :closed}}}},
+                      {^b2, {:error, %Error{reason: :disconnected, detail: :closed}}}},
                      2_000
 
       assert_receive {:DOWN, ^zc1_mon, :process, ^zc1, {:disconnected, :closed}}, 2_000
-      refute_receive {:forwarded, :owner1, {:zeroconf, ^b1, _}}, 30
-      refute_receive {:forwarded, :owner2, {:zeroconf, ^b2, _}}, 30
+      refute_receive {:forwarded, :owner1, {^b1, _}}, 30
+      refute_receive {:forwarded, :owner2, {^b2, _}}, 30
 
       # 4. Sudden Bonjour.Server exit exercises disconnect_stop/2 with non-empty handles end-to-end.
       {zc2, transport2} = start_zeroconf_bonjour()
@@ -2896,11 +3006,11 @@ defmodule Zeroconf.BonjourTest do
       Process.exit(bonjour_server2, :kill)
 
       assert_receive {:forwarded, :owner3,
-                      {:zeroconf, ^b3, {:error, %Error{reason: :disconnected, detail: :killed}}}},
+                      {^b3, {:error, %Error{reason: :disconnected, detail: :killed}}}},
                      2_000
 
       assert_receive {:forwarded, :owner3,
-                      {:zeroconf, ^w3, {:error, %Error{reason: :disconnected, detail: :killed}}}},
+                      {^w3, {:error, %Error{reason: :disconnected, detail: :killed}}}},
                      2_000
 
       assert_receive {:DOWN, ^zc2_mon, :process, ^zc2, {:disconnected, :killed}}, 2_000
@@ -2994,13 +3104,11 @@ defmodule Zeroconf.BonjourTest do
       :ok = FakeTransport.peer_send(transport, 1, svc_err <> rec_err)
 
       assert_receive {:forwarded, :b8_owner,
-                      {:zeroconf, ^svc_ref,
-                       {:error, %Error{reason: :daemon_error, detail: :bad_param}}}},
+                      {^svc_ref, {:error, %Error{reason: :daemon_error, detail: :bad_param}}}},
                      2_000
 
       assert_receive {:forwarded, :b8_owner,
-                      {:zeroconf, ^rec_ref,
-                       {:error, %Error{reason: :daemon_error, detail: :no_memory}}}},
+                      {^rec_ref, {:error, %Error{reason: :daemon_error, detail: :no_memory}}}},
                      2_000
 
       # Both handles and the owner monitor remain active across all layers.
@@ -3138,7 +3246,7 @@ defmodule Zeroconf.BonjourTest do
 
   defp forward_zeroconf_loop(parent, tag) do
     receive do
-      {:zeroconf, _ref, _event} = msg ->
+      {ref, _event} = msg when is_reference(ref) ->
         send(parent, {:forwarded, tag, msg})
         forward_zeroconf_loop(parent, tag)
     end
