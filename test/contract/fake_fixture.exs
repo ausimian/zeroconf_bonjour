@@ -10,7 +10,7 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
   alias Zeroconf.Bonjour.Contract.FakeDaemon
   alias Zeroconf.Bonjour.Test.FakeTransport
   alias Zeroconf.Contract.Helpers
-  alias Zeroconf.Instance
+  alias Zeroconf.{Instance, Record}
 
   @impl Zeroconf.Contract.Fixture
   def capabilities do
@@ -18,7 +18,13 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
       reconfirm_record: true,
       supervision_restart: true,
       stall_registration: true,
-      stall_resolve_address: true
+      stall_resolve_address: true,
+      supports_stalled_lookup: true,
+      dual_stack_coalescing: false,
+      async_update_record_errors: true,
+      observed_record_ttl: :integer,
+      validate_backend_opts: true,
+      conflicting_reverse_ptr: true
     }
   end
 
@@ -27,6 +33,7 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
     auto_establish = Keyword.get(opts, :auto_establish, true)
     {:ok, daemon} = FakeDaemon.start_link(auto_establish: auto_establish)
     transport = FakeDaemon.transport(daemon)
+    extra_backend_opts = Keyword.get(opts, :extra_backend_opts, [])
 
     backend_opts =
       [
@@ -35,7 +42,7 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
         connect_timeout: 2_000,
         register_timeout: Keyword.get(opts, :register_timeout, 2_000),
         reconfirm_timeout: 2_000
-      ]
+      ] ++ extra_backend_opts
 
     if Keyword.get(opts, :supervised, false) do
       children = [{Zeroconf, backend: Zeroconf.Bonjour, backend_opts: backend_opts}]
@@ -43,8 +50,14 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
       [{_, zc, :worker, _}] = Supervisor.which_children(sup)
       {:ok, %{zc: zc, supervisor: sup, daemon: daemon}}
     else
-      {:ok, zc} = Zeroconf.start_link(backend: Zeroconf.Bonjour, backend_opts: backend_opts)
-      {:ok, %{zc: zc, supervisor: nil, daemon: daemon}}
+      case Zeroconf.start_link(backend: Zeroconf.Bonjour, backend_opts: backend_opts) do
+        {:ok, zc} ->
+          {:ok, %{zc: zc, supervisor: nil, daemon: daemon}}
+
+        {:error, reason} ->
+          Helpers.stop_safely(daemon)
+          {:error, reason}
+      end
     end
   end
 
@@ -56,13 +69,16 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
 
   @impl Zeroconf.Contract.Fixture
   def resource_counts(%{zc: zc, daemon: daemon}) do
-    %{backend_state: %{handles: backend_handles, server: bonjour_server}} = :sys.get_state(zc)
+    %{backend_state: %{handles: backend_handles, pending: pending, server: bonjour_server}} =
+      :sys.get_state(zc)
+
     %{mux: mux} = :sys.get_state(bonjour_server)
     mux_handles = map_size(mux.operations) + map_size(mux.records)
 
     %{
       backend_handles: max(map_size(backend_handles), mux_handles),
-      daemon_handles: FakeDaemon.active_count(daemon)
+      daemon_handles: FakeDaemon.active_count(daemon),
+      pending_ops: map_size(pending)
     }
   end
 
@@ -93,16 +109,42 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
 
   @impl Zeroconf.Contract.Fixture
   def script_query_record(%{daemon: daemon}, name, rr_type, events) do
-    FakeDaemon.put_script(
-      daemon,
-      {:query_record, trim_dot(name), rr_type_to_int(rr_type)},
-      events
-    )
+    {:ok, code} = Record.rr_type_to_code(rr_type)
+    FakeDaemon.put_script(daemon, {:query_record, trim_dot(name), code}, events)
   end
 
   @impl Zeroconf.Contract.Fixture
   def script_resolve_address(%{daemon: daemon}, ip, response) do
     FakeDaemon.put_script(daemon, {:resolve_address, ip}, response)
+  end
+
+  @impl Zeroconf.Contract.Fixture
+  def script_conflicting_reverse_address(%{daemon: daemon}, ip, multicast_host, unicast_host) do
+    FakeDaemon.put_script(
+      daemon,
+      {:resolve_address, ip},
+      {:conflict, multicast_host, unicast_host}
+    )
+  end
+
+  @impl Zeroconf.Contract.Fixture
+  def script_stalled_resolve_service(
+        %{daemon: daemon},
+        %Instance{name: name, type: type},
+        notify_pid
+      ) do
+    FakeDaemon.put_script(daemon, {:resolve_service, name, trim_dot(type)}, {:stall, notify_pid})
+  end
+
+  @impl Zeroconf.Contract.Fixture
+  def release_stalled_lookup(%{daemon: daemon}, stall_token, response) do
+    FakeDaemon.release_stalled_lookup(daemon, stall_token, response)
+  end
+
+  @impl Zeroconf.Contract.Fixture
+  def script_update_record_error(%{zc: zc, daemon: daemon}, ref, reason) do
+    reg_index = lookup_record_index!(zc, ref)
+    FakeDaemon.put_script(daemon, {:update_record_error, reg_index}, reason)
   end
 
   @impl Zeroconf.Contract.Fixture
@@ -116,9 +158,40 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
   end
 
   @impl Zeroconf.Contract.Fixture
+  def emit_subtype_service_event(
+        %{zc: zc, daemon: daemon},
+        ref,
+        direction,
+        subtype,
+        %Instance{} = inst
+      ) do
+    client_context = lookup_client_context!(zc, ref)
+    FakeDaemon.push_subtype_event(daemon, client_context, direction, subtype, inst)
+  end
+
+  @impl Zeroconf.Contract.Fixture
+  def emit_dual_stack_service_event(ctx, ref, _protocol, direction, %Instance{} = inst) do
+    event = if direction == :added, do: {:service_added, inst}, else: {:service_removed, inst}
+    emit_event(ctx, ref, event)
+  end
+
+  @impl Zeroconf.Contract.Fixture
+  def emit_batch_marker(_ctx, _ref, _marker) do
+    # Bonjour has no standalone wire opcode for :all_for_now/:done; every discovery
+    # reply sent by FakeDaemon already clears MoreComing to exercise suppression.
+    :ok
+  end
+
+  @impl Zeroconf.Contract.Fixture
   def inject_handle_error(%{zc: zc, daemon: daemon}, ref, reason) do
     client_context = lookup_client_context!(zc, ref)
     FakeDaemon.push_error(daemon, client_context, reason)
+  end
+
+  @impl Zeroconf.Contract.Fixture
+  def inject_service_late_collision(%{zc: zc, daemon: daemon}, ref, auto_rename) do
+    client_context = lookup_client_context!(zc, ref)
+    FakeDaemon.inject_service_late_collision(daemon, client_context, auto_rename)
   end
 
   @impl Zeroconf.Contract.Fixture
@@ -145,13 +218,20 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
     end
   end
 
-  defp trim_dot(str), do: String.trim_trailing(str, ".")
+  defp lookup_record_index!(zc, ref) do
+    {:ok, backend_ref} = Helpers.backend_ref_for(zc, ref)
+    %{backend_state: %{server: bonjour_server}} = :sys.get_state(zc)
+    %{mux: mux} = :sys.get_state(bonjour_server)
 
-  defp rr_type_to_int(:a), do: 1
-  defp rr_type_to_int(:cname), do: 5
-  defp rr_type_to_int(:ptr), do: 12
-  defp rr_type_to_int(:txt), do: 16
-  defp rr_type_to_int(:aaaa), do: 28
-  defp rr_type_to_int(:srv), do: 33
-  defp rr_type_to_int(n) when is_integer(n), do: n
+    case Map.fetch!(mux.refs, backend_ref) do
+      {:record, reg_index} ->
+        reg_index
+
+      {:op, client_context} ->
+        %{reg_index: reg_index} = Map.fetch!(mux.operations, client_context)
+        reg_index
+    end
+  end
+
+  defp trim_dot(str), do: String.trim_trailing(str, ".")
 end

@@ -1,14 +1,23 @@
 unless Code.ensure_loaded?(Zeroconf.Bonjour.Contract.Loaded) do
-  zeroconf_path =
-    Mix.Project.deps_paths()[:zeroconf] ||
-      raise "Could not locate :zeroconf dependency path for shared contract suite"
+  contract_dir =
+    case System.get_env("ZEROCONF_CONTRACT_DIR") do
+      dir when is_binary(dir) and dir != "" ->
+        dir
 
-  contract_loader = Path.join(zeroconf_path, "test/contract/loader.exs")
+      _ ->
+        zeroconf_path =
+          Mix.Project.deps_paths()[:zeroconf] ||
+            raise "Could not locate :zeroconf dependency path for shared contract suite"
+
+        Path.join(zeroconf_path, "test/contract")
+    end
+
+  contract_loader = Path.join(contract_dir, "loader.exs")
 
   unless File.exists?(contract_loader) do
     raise """
     Shared Zeroconf contract suite not found at #{contract_loader}.
-    Ensure :zeroconf includes `test/contract/loader.exs`.
+    Ensure :zeroconf includes `test/contract/loader.exs` or set ZEROCONF_CONTRACT_DIR.
     """
   end
 

@@ -19,7 +19,9 @@ defmodule Zeroconf.Bonjour.Contract.LiveFixture do
     %{
       reconfirm_record: true,
       exact_txt_order: true,
-      strip_avahi_cookie_txt: false
+      observed_record_ttl: :integer,
+      strip_avahi_cookie_txt: false,
+      supports_multicast_ptr_registration: true
     }
   end
 
@@ -35,4 +37,11 @@ defmodule Zeroconf.Bonjour.Contract.LiveFixture do
 
   @impl Zeroconf.Contract.LiveFixture
   def stop_server(zc), do: Helpers.stop_safely(zc)
+
+  @impl Zeroconf.Contract.LiveFixture
+  def live_handle_count(zc) do
+    %{backend_state: %{handles: handles, server: bonjour_server}} = :sys.get_state(zc)
+    %{mux: mux} = :sys.get_state(bonjour_server)
+    max(map_size(handles), map_size(mux.operations) + map_size(mux.records))
+  end
 end
