@@ -709,11 +709,23 @@ defmodule Zeroconf.BonjourTest do
 
       :ok = FakeTransport.peer_send(transport, 1, http1 <> ssh1 <> http2)
 
-      assert_receive {^ref1, {:service_added, %Instance{name: "Web1", type: "_http._tcp"}}}
-      assert_receive {^ref2, {:service_added, %Instance{name: "Shell1", type: "_ssh._tcp"}}}
-      assert_receive {^ref2, :all_for_now}
-      assert_receive {^ref1, {:service_added, %Instance{name: "Web2", type: "_http._tcp"}}}
-      assert_receive {^ref1, :all_for_now}
+      events =
+        for _ <- 1..5 do
+          receive do
+            {ref, event} when ref in [ref1, ref2] -> {ref, event}
+          after
+            500 -> flunk("Timed out waiting for interleaved subscription event")
+          end
+        end
+
+      assert [
+               {^ref1, {:service_added, %Instance{name: "Web1", type: "_http._tcp"}}},
+               {^ref2, {:service_added, %Instance{name: "Shell1", type: "_ssh._tcp"}}},
+               {^ref2, :all_for_now},
+               {^ref1, {:service_added, %Instance{name: "Web2", type: "_http._tcp"}}},
+               {^ref1, :all_for_now}
+             ] = events
+
       legacy_tag = :zeroconf
       refute_receive {^legacy_tag, _, _}, 30
 
