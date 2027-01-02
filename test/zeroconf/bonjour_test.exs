@@ -1962,6 +1962,45 @@ defmodule Zeroconf.BonjourTest do
       end
     end
 
+    test "queued resolve_service honors core's pre-queue deadline for MoreComing grace timer" do
+      {zc, transport} = start_zeroconf_bonjour()
+      inst = %Instance{name: "Queued", type: "_ipp._tcp", domain: "local", interface_index: 4}
+
+      # Simulate 35 ms of mailbox queueing inside Zeroconf.Server before Bonjour callback runs.
+      :sys.suspend(zc)
+      task = Task.async(fn -> Zeroconf.resolve_service(zc, inst, timeout: 80) end)
+      Process.sleep(35)
+      :sys.resume(zc)
+
+      {:ok, res_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 7, client_context: ctx}, {:resolve, _}} = Frame.decode_frame(res_wire)
+
+      {:ok, reply} =
+        Frame.encode_reply(
+          {:resolve_reply,
+           %{
+             flags: Frame.flag_more_coming(),
+             interface_index: 4,
+             error: 0,
+             fullname: "Queued._ipp._tcp.local.",
+             target: "queued.local.",
+             port: 631,
+             txt_record: <<5, "ver=1">>
+           }},
+          ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, reply)
+
+      assert {:ok, %Service{txt: [{"ver", "1"}], port: 631, interface_index: 4}} =
+               Task.await(task, 2_000)
+
+      {:ok, cancel_res} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx}, :cancel} =
+               Frame.decode_frame(cancel_res)
+    end
+
     test "delayed Bonjour.Server honors short open timeout, non-blocking cancel_pending, and combined register_timeout" do
       {zc, transport} = start_zeroconf_bonjour(register_timeout: 80)
       bonjour_server = :sys.get_state(zc).backend_state.server

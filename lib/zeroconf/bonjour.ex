@@ -256,7 +256,7 @@ defmodule Zeroconf.Bonjour do
   end
 
   defp open_and_await_service(params, opts, state) do
-    deadline = deadline_for(state.register_timeout)
+    deadline = register_deadline(opts, state.register_timeout)
 
     case safe_call(fn ->
            Server.open(state.server, {:reg_service, params}, [], remaining_ms(deadline))
@@ -328,7 +328,7 @@ defmodule Zeroconf.Bonjour do
           ttl: ttl
         }
 
-        do_register_record(params, state)
+        do_register_record(params, opts, state)
 
       {:error, %Error{} = err} ->
         {:error, err, state}
@@ -349,7 +349,7 @@ defmodule Zeroconf.Bonjour do
       ttl: record.ttl
     }
 
-    do_register_record(params, state)
+    do_register_record(params, opts, state)
   end
 
   @doc """
@@ -473,7 +473,7 @@ defmodule Zeroconf.Bonjour do
   @impl Zeroconf.Backend
   def resolve_service_meta(%Instance{} = instance, opts, %__MODULE__{} = state) do
     timeout = Keyword.get(opts, :timeout, @default_resolve_timeout)
-    deadline = deadline_for(timeout)
+    deadline = deadline_from_opts(opts, timeout)
 
     req =
       {:resolve,
@@ -509,7 +509,7 @@ defmodule Zeroconf.Bonjour do
   @impl Zeroconf.Backend
   def resolve_address(ip, opts, %__MODULE__{} = state) do
     timeout = Keyword.get(opts, :timeout, @default_resolve_timeout)
-    deadline = deadline_for(timeout)
+    deadline = deadline_from_opts(opts, timeout)
     interface_index = Keyword.get(opts, :interface_index, 0)
 
     case ip_to_arpa(ip) do
@@ -676,8 +676,8 @@ defmodule Zeroconf.Bonjour do
     end
   end
 
-  defp do_register_record(params, state) do
-    deadline = deadline_for(state.register_timeout)
+  defp do_register_record(params, opts, state) do
+    deadline = register_deadline(opts, state.register_timeout)
 
     case safe_call(fn ->
            Server.register_record(state.server, params, [], remaining_ms(deadline))
@@ -1395,6 +1395,26 @@ defmodule Zeroconf.Bonjour do
       0 -> :ok
     end
   end
+
+  defp deadline_from_opts(opts, fallback_timeout) do
+    case Keyword.get(opts, :deadline) do
+      :infinity -> :infinity
+      ms when is_integer(ms) -> ms
+      _other -> deadline_for(fallback_timeout)
+    end
+  end
+
+  defp register_deadline(opts, register_timeout) do
+    earlier_deadline(
+      Keyword.get(opts, :deadline, :infinity),
+      deadline_for(register_timeout)
+    )
+  end
+
+  defp earlier_deadline(:infinity, b), do: b
+  defp earlier_deadline(a, :infinity), do: a
+  defp earlier_deadline(a, b) when is_integer(a) and is_integer(b), do: min(a, b)
+  defp earlier_deadline(_other, b), do: b
 
   defp deadline_for(:infinity), do: :infinity
 
