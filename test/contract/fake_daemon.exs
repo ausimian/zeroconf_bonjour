@@ -517,31 +517,22 @@ defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
     wire =
       Enum.map_join(events, "", fn
         {:address_added, ip, ifi} ->
-          {:ok, rr_atom, rdata} = Rdata.encode_ip(ip)
-          rr_type = if rr_atom == :a, do: Frame.type_a(), else: Frame.type_aaaa()
+          encode_addrinfo_frame(
+            ctx,
+            host,
+            ip,
+            ifi,
+            bor(Frame.flag_add(), Frame.flag_more_coming()),
+            120
+          )
 
+        {:address_removed, ip, ifi} ->
+          encode_addrinfo_frame(ctx, host, ip, ifi, Frame.flag_more_coming(), 0)
+
+        {:error, reason} ->
           {:ok, frame} =
             Frame.encode_reply(
-              {:addrinfo_reply,
-               %{
-                 flags: bor(Frame.flag_add(), Frame.flag_more_coming()),
-                 interface_index: ifi,
-                 error: 0,
-                 hostname: ensure_dot(host),
-                 rr_type: rr_type,
-                 rr_class: Frame.class_in(),
-                 rdata: rdata,
-                 ttl: 120
-               }},
-              ctx
-            )
-
-          frame
-
-        {:error, _reason} ->
-          {:ok, frame} =
-            Frame.encode_reply(
-              {:async_error, %{flags: 0, interface_index: 0, error: @err_unknown}},
+              {:async_error, %{flags: 0, interface_index: 0, error: error_code(reason)}},
               ctx
             )
 
@@ -553,12 +544,40 @@ defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
 
   defp send_addrinfo_events(_transport, _conn_id, _ctx, _host, _other), do: :ok
 
+  defp encode_addrinfo_frame(ctx, host, ip, ifi, flags, ttl) do
+    {:ok, rr_atom, rdata} = Rdata.encode_ip(ip)
+    rr_type = if rr_atom == :a, do: Frame.type_a(), else: Frame.type_aaaa()
+
+    {:ok, frame} =
+      Frame.encode_reply(
+        {:addrinfo_reply,
+         %{
+           flags: flags,
+           interface_index: ifi,
+           error: 0,
+           hostname: ensure_dot(host),
+           rr_type: rr_type,
+           rr_class: Frame.class_in(),
+           rdata: rdata,
+           ttl: ttl
+         }},
+        ctx
+      )
+
+    frame
+  end
+
   defp handle_query(conn_id, ctx, %{rr_type: 12, name: name} = req, state) do
     case parse_arpa_ip(name) do
       {:ok, ip} ->
-        {script, next_state} = pop_script(state, {:resolve_address, ip})
-        send_ptr_response(state.transport, conn_id, ctx, req, script)
-        next_state
+        case pop_script(state, {:resolve_address, ip}) do
+          {:default, next_state} ->
+            handle_regular_query(conn_id, ctx, req, next_state)
+
+          {script, next_state} ->
+            send_ptr_response(state.transport, conn_id, ctx, req, script)
+            next_state
+        end
 
       :error ->
         handle_regular_query(conn_id, ctx, req, state)
@@ -721,6 +740,16 @@ defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
   defp encode_discovery_reply(ctx, {:record_removed, %Record{} = rec}) do
     encode_record_reply(ctx, 0, rec)
   end
+
+  defp encode_discovery_reply(ctx, {:error, reason}) do
+    Frame.encode_reply(
+      {:async_error, %{flags: 0, interface_index: 0, error: error_code(reason)}},
+      ctx
+    )
+  end
+
+  defp error_code(:collision), do: Frame.err_name_conflict()
+  defp error_code(_reason), do: @err_unknown
 
   defp encode_service_type_reply(ctx, flags, type, domain, ifi) do
     [svc_name, proto] = String.split(trim_dot(type), ".", parts: 2)

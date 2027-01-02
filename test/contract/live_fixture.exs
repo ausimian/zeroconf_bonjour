@@ -47,7 +47,9 @@ defmodule Zeroconf.Bonjour.Contract.LiveFixture do
   def live_handle_count(zc) do
     %{backend_state: %{handles: handles, server: bonjour_server}} = :sys.get_state(zc)
     %{mux: mux} = :sys.get_state(bonjour_server)
-    max(map_size(handles), map_size(mux.operations) + map_size(mux.records))
+    op_refs = MapSet.new(Map.values(mux.operations), & &1.ref)
+    rec_refs = MapSet.new(Map.values(mux.records), & &1.ref)
+    max(map_size(handles), MapSet.union(op_refs, rec_refs) |> MapSet.size())
   end
 
   @impl Zeroconf.Contract.LiveFixture

@@ -37,20 +37,29 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
     transport = FakeDaemon.transport(daemon)
     extra_backend_opts = Keyword.get(opts, :extra_backend_opts, [])
 
+    default_backend_opts = [
+      transport: FakeTransport,
+      transport_opts: [endpoint: transport],
+      connect_timeout: 2_000,
+      register_timeout: Keyword.get(opts, :register_timeout, 2_000),
+      reconfirm_timeout: 2_000
+    ]
+
     backend_opts =
-      [
-        transport: FakeTransport,
-        transport_opts: [endpoint: transport],
-        connect_timeout: 2_000,
-        register_timeout: Keyword.get(opts, :register_timeout, 2_000),
-        reconfirm_timeout: 2_000
-      ] ++ extra_backend_opts
+      Keyword.drop(default_backend_opts, Keyword.keys(extra_backend_opts)) ++ extra_backend_opts
 
     if Keyword.get(opts, :supervised, false) do
       children = [{Zeroconf, backend: Zeroconf.Bonjour, backend_opts: backend_opts}]
-      {:ok, sup} = Supervisor.start_link(children, strategy: :one_for_one)
-      [{_, zc, :worker, _}] = Supervisor.which_children(sup)
-      {:ok, %{zc: zc, supervisor: sup, daemon: daemon}}
+
+      case start_supervised(children) do
+        {:ok, sup} ->
+          [{_, zc, :worker, _}] = Supervisor.which_children(sup)
+          {:ok, %{zc: zc, supervisor: sup, daemon: daemon}}
+
+        {:error, reason} ->
+          Helpers.stop_safely(daemon)
+          {:error, reason}
+      end
     else
       case Zeroconf.start_link(backend: Zeroconf.Bonjour, backend_opts: backend_opts) do
         {:ok, zc} ->
@@ -75,7 +84,7 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
       :sys.get_state(zc)
 
     %{mux: mux} = :sys.get_state(bonjour_server)
-    mux_handles = map_size(mux.operations) + map_size(mux.records)
+    mux_handles = distinct_mux_handle_count(mux)
 
     %{
       backend_handles: max(map_size(backend_handles), mux_handles),
@@ -195,8 +204,12 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
 
   @impl Zeroconf.Contract.Fixture
   def emit_batch_marker(_ctx, _ref, _marker) do
-    # Bonjour has no standalone wire opcode for :all_for_now/:done; every discovery
-    # reply sent by FakeDaemon already clears MoreComing to exercise suppression.
+    # Platform limitation: mDNSResponder IPC has no standalone wire opcode for
+    # :all_for_now or :done, and Bonjour's service, service-type, and domain
+    # browse translators never emit batch markers when MoreComing clears.
+    # Actual internal :all_for_now suppression is exercised on watch_record
+    # (whose query_reply translator emits :all_for_now when MoreComing clears)
+    # in Zeroconf.Bonjour.ContractTest.
     :ok
   end
 
@@ -250,6 +263,42 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
         reg_index
     end
   end
+
+  defp distinct_mux_handle_count(mux) do
+    op_refs = MapSet.new(Map.values(mux.operations), & &1.ref)
+    rec_refs = MapSet.new(Map.values(mux.records), & &1.ref)
+    MapSet.union(op_refs, rec_refs) |> MapSet.size()
+  end
+
+  defp start_supervised(children) do
+    prev_trap = Process.flag(:trap_exit, true)
+
+    try do
+      case Supervisor.start_link(children, strategy: :one_for_one) do
+        {:ok, sup} ->
+          {:ok, sup}
+
+        {:error, reason} ->
+          flush_supervisor_exit(reason)
+          {:error, unwrap_supervisor_error(reason)}
+      end
+    after
+      Process.flag(:trap_exit, prev_trap)
+    end
+  end
+
+  defp flush_supervisor_exit(reason) do
+    receive do
+      {:EXIT, _sup, ^reason} -> :ok
+    after
+      0 -> :ok
+    end
+  end
+
+  defp unwrap_supervisor_error({:shutdown, {:failed_to_start_child, _child_id, reason}}),
+    do: reason
+
+  defp unwrap_supervisor_error(reason), do: reason
 
   defp trim_dot(str), do: String.trim_trailing(str, ".")
 end
