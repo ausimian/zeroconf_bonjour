@@ -83,6 +83,7 @@ defmodule Zeroconf.Bonjour do
   @resolve_more_coming_grace_ms 100
   @resolve_deadline_margin_ms 40
   @default_ttl 120
+  @max_txt_history 64
   @max_u32 0xFFFF_FFFF
   @zero_context <<0, 0, 0, 0, 0, 0, 0, 0>>
   @service_types_regtype "_services._dns-sd._udp"
@@ -95,8 +96,15 @@ defmodule Zeroconf.Bonjour do
     :reconfirm_timeout
   ]
 
+  @type service_handle :: %{
+          service: Service.t(),
+          base_txt: Service.txt(),
+          txt_history: [Service.txt()],
+          overflow_count: non_neg_integer()
+        }
+
   @type handle_kind ::
-          :service
+          {:service, service_handle()}
           | :record
           | :browse_services
           | :browse_service_types
@@ -295,12 +303,21 @@ defmodule Zeroconf.Bonjour do
   encoded and written to `mDNSResponder`. Successful updates receive no daemon
   reply; daemon rejections arrive asynchronously as
   `{ref, {:error, %Zeroconf.Error{}}}` to the handle owner.
+
+  To keep subsequent `{:service_renamed, %Zeroconf.Service{}}` snapshots
+  accurate after asynchronous rejections, `Zeroconf.Bonjour` tracks a bounded
+  LIFO history of recent TXT updates against the original registered TXT. This
+  LIFO rollback is a best-effort heuristic: because `mDNSResponder`'s
+  `IPC_FLAGS_NOERRSD` `TXT_RECORD_INDEX` updates carry no positive
+  acknowledgement and no per-update identifier in `async_error_op`, exact
+  attribution across overlapping pipelined updates is not available on the
+  wire.
   """
   @impl Zeroconf.Backend
   def update_service_txt(handle, txt, %__MODULE__{} = state) do
     case Map.fetch(state.handles, handle) do
-      {:ok, :service} ->
-        encode_and_update_service_txt(handle, txt, state)
+      {:ok, {:service, service_entry}} ->
+        encode_and_update_service_txt(handle, service_entry, txt, state)
 
       {:ok, _other_kind} ->
         {:error, Error.new(:invalid_state, :not_a_service), state}
@@ -310,17 +327,21 @@ defmodule Zeroconf.Bonjour do
     end
   end
 
-  defp encode_and_update_service_txt(handle, txt, state) do
+  defp encode_and_update_service_txt(handle, service_entry, txt, state) do
     case Txt.encode(txt) do
-      {:ok, txt_wire} -> send_service_txt_update(handle, txt_wire, state)
+      {:ok, txt_wire} -> send_service_txt_update(handle, service_entry, txt, txt_wire, state)
       {:error, %Error{} = err} -> {:error, err, state}
     end
   end
 
-  defp send_service_txt_update(handle, txt_wire, state) do
+  defp send_service_txt_update(handle, service_entry, txt, txt_wire, state) do
     case safe_call(fn -> Server.update_service_txt(state.server, handle, txt_wire, 0) end) do
-      :ok -> {:ok, state}
-      {:error, reason} -> {:error, to_error(reason), state}
+      :ok ->
+        updated_entry = push_service_txt(service_entry, txt)
+        {:ok, %{state | handles: Map.put(state.handles, handle, {:service, updated_entry})}}
+
+      {:error, reason} ->
+        {:error, to_error(reason), state}
     end
   end
 
@@ -769,6 +790,37 @@ defmodule Zeroconf.Bonjour do
     end
   end
 
+  defp handle_active_bonjour(ref, {:reg_service_reply, %{error: 0} = reply}, state) do
+    case Map.fetch(state.handles, ref) do
+      {:ok, {:service, service_entry}} ->
+        handle_service_rename_reply(ref, service_entry, reply, state)
+
+      _other ->
+        {:ok, [], state}
+    end
+  end
+
+  defp handle_active_bonjour(ref, {:error, reason}, state) do
+    case Map.fetch(state.handles, ref) do
+      {:ok, {:service, service_entry}} ->
+        # LIFO rollback is a best-effort heuristic: mDNSResponder's
+        # IPC_FLAGS_NOERRSD update_record_request for TXT_RECORD_INDEX carries
+        # no positive acknowledgement and no per-update ID in async_error_op
+        # (client_context = service_ctx, reg_index = 0), so exact attribution
+        # across overlapping pipelined updates is not available on the wire.
+        rolled_back = pop_service_txt(service_entry)
+        next_state = %{state | handles: Map.put(state.handles, ref, {:service, rolled_back})}
+        {:ok, [{:event, ref, {:error, to_error(reason)}}], next_state}
+
+      {:ok, kind} ->
+        events = translate_event(ref, kind, {:error, reason})
+        {:ok, events, state}
+
+      :error ->
+        {:ok, [], state}
+    end
+  end
+
   defp handle_active_bonjour(ref, payload, state) do
     case Map.fetch(state.handles, ref) do
       {:ok, kind} ->
@@ -778,6 +830,83 @@ defmodule Zeroconf.Bonjour do
       :error ->
         {:ok, [], state}
     end
+  end
+
+  defp handle_service_rename_reply(ref, %{service: %Service{} = service} = entry, reply, state) do
+    if add_flag?(reply.flags) do
+      # mDNSResponder sets interfaceIndex = 0 in reg_service_reply_op even
+      # when the registration was scoped to a specific interface.
+      confirmed_ifi =
+        if reply.interface_index == 0, do: service.interface_index, else: reply.interface_index
+
+      updated_service = %{
+        service
+        | name: reply.name,
+          type: trim_trailing_dot(reply.regtype),
+          domain: trim_trailing_dot(reply.domain),
+          interface_index: confirmed_ifi
+      }
+
+      if service_identity_changed?(service, updated_service) do
+        next_entry = %{entry | service: updated_service}
+        next_state = %{state | handles: Map.put(state.handles, ref, {:service, next_entry})}
+        {:ok, [{:event, ref, {:service_renamed, updated_service}}], next_state}
+      else
+        {:ok, [], state}
+      end
+    else
+      {:ok, [], state}
+    end
+  end
+
+  defp push_service_txt(
+         %{service: service, txt_history: history, overflow_count: overflow} = entry,
+         txt
+       ) do
+    {next_history, next_overflow} = trim_txt_history([txt | history], overflow, @max_txt_history)
+
+    %{
+      entry
+      | service: %{service | txt: txt},
+        txt_history: next_history,
+        overflow_count: next_overflow
+    }
+  end
+
+  defp trim_txt_history(history, overflow, max_len) do
+    if length(history) > max_len do
+      {Enum.take(history, max_len), overflow + 1}
+    else
+      {history, overflow}
+    end
+  end
+
+  defp pop_service_txt(
+         %{service: service, base_txt: base_txt, txt_history: [_rejected | rest]} = entry
+       ) do
+    effective_txt =
+      case rest do
+        [prev_txt | _] -> prev_txt
+        [] -> base_txt
+      end
+
+    %{entry | service: %{service | txt: effective_txt}, txt_history: rest}
+  end
+
+  defp pop_service_txt(
+         %{service: service, base_txt: base_txt, txt_history: [], overflow_count: overflow} =
+           entry
+       )
+       when overflow > 0 do
+    %{entry | service: %{service | txt: base_txt}, overflow_count: overflow - 1}
+  end
+
+  defp pop_service_txt(%{txt_history: [], overflow_count: 0} = entry), do: entry
+
+  defp service_identity_changed?(%Service{} = old_svc, %Service{} = new_svc) do
+    new_svc.name != old_svc.name or
+      new_svc.domain != old_svc.domain or
+      new_svc.type != old_svc.type
   end
 
   defp handle_pending_bonjour(
@@ -806,10 +935,17 @@ defmodule Zeroconf.Bonjour do
       interface_index: confirmed_ifi
     }
 
+    service_entry = %{
+      service: service,
+      base_txt: service.txt,
+      txt_history: [],
+      overflow_count: 0
+    }
+
     next_state = %{
       state
       | pending: Map.delete(state.pending, ref),
-        handles: Map.put(state.handles, ref, :service)
+        handles: Map.put(state.handles, ref, {:service, service_entry})
     }
 
     {:ok, [{:pending_reply, ref, {:service_registered, ref, service}}], next_state}
