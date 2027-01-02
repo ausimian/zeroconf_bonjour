@@ -13,7 +13,10 @@ defmodule Zeroconf.Bonjour.Server do
     * Once connected, subordinate requests (`open/4`, `register_record/4`,
       `add_record/5`, `update_service_txt/5`, `update_record/4`, `cancel/3`)
       use `IPC_FLAGS_NOERRSD` (requiring no `SCM_RIGHTS`) and route replies and
-      errors to each operation's watcher process as `{:bonjour, ref, event}`.
+      recoverable errors to each operation's watcher process as
+      `{:bonjour, ref, event}`, and permanent handle failures (where the
+      operation has been removed from the multiplexer and watcher table,
+      including daemon disconnect) as `{:bonjour, ref, {:terminal_error, reason}}`.
     * On daemon EOF, transport error, or handshake timeout, all pending sync
       callers and active watchers are released deterministically, the socket is
       closed, and an optional `:notify` process receives
@@ -128,8 +131,10 @@ defmodule Zeroconf.Bonjour.Server do
   Opens a multiplexed subordinate operation (`:reg_service`, `:browse`,
   `:resolve`, `:addrinfo`, `:query`, or `:enumeration`) on a connected server.
 
-  Replies and errors for the operation are delivered to `:owner` (defaulting to
-  the caller) as `{:bonjour, ref, event}`.
+  Replies and recoverable errors for the operation are delivered to `:owner`
+  (defaulting to the caller) as `{:bonjour, ref, event}`. Terminal errors that
+  permanently retire the operation (including fatal daemon errors and
+  disconnect) are delivered as `{:bonjour, ref, {:terminal_error, reason}}`.
   """
   @spec open(GenServer.server(), Frame.request(), keyword(), timeout()) ::
           {:ok, reference()} | {:error, term()}
@@ -779,20 +784,26 @@ defmodule Zeroconf.Bonjour.Server do
   end
 
   defp deliver_event(state, ref, payload) do
+    active? = Map.has_key?(state.mux.refs, ref)
+    event = maybe_mark_terminal(payload, active?)
+
     case Map.fetch(state.watchers, ref) do
       {:ok, pid} ->
-        Kernel.send(pid, {:bonjour, ref, payload})
+        Kernel.send(pid, {:bonjour, ref, event})
 
       :error ->
         :ok
     end
 
-    if Map.has_key?(state.mux.refs, ref) do
+    if active? do
       state
     else
       %{state | watchers: Map.delete(state.watchers, ref)}
     end
   end
+
+  defp maybe_mark_terminal({:error, reason}, false), do: {:terminal_error, reason}
+  defp maybe_mark_terminal(payload, _active?), do: payload
 
   defp handle_disconnect(%__MODULE__{mux: %Mux{phase: :closed}} = state, _reason) do
     state |> cancel_handshake_timer() |> close_socket()
@@ -815,8 +826,10 @@ defmodule Zeroconf.Bonjour.Server do
   end
 
   defp execute_eof_actions(state, [{:deliver, ref, payload} | rest]) do
+    event = maybe_mark_terminal(payload, false)
+
     case Map.fetch(state.watchers, ref) do
-      {:ok, pid} -> Kernel.send(pid, {:bonjour, ref, payload})
+      {:ok, pid} -> Kernel.send(pid, {:bonjour, ref, event})
       :error -> :ok
     end
 

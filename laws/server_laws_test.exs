@@ -651,7 +651,7 @@ defmodule Zeroconf.Bonjour.ServerLawEofWatcher do
     case Server.open(server, @browse_req, [], :infinity) do
       {:ok, ref} ->
         receive do
-          {:bonjour, ^ref, {:error, :closed}} -> :ok
+          {:bonjour, ^ref, {:terminal_error, :closed}} -> :ok
         end
 
         # Post-EOF open must return {:error, :closed} immediately without hanging.
@@ -1216,7 +1216,7 @@ defmodule Zeroconf.Bonjour.ServerLawsTest do
 
     # Daemon EOF fan-out across two concurrent watchers: once an operation is
     # open, daemon EOF releases every active watcher with
-    # {:bonjour, ref, {:error, :closed}} and any racing opener with
+    # {:bonjour, ref, {:terminal_error, :closed}} and any racing opener with
     # {:error, :closed}, with zero hung callers and :notify informed.
     server_law server_eof_fanout_releases_watchers_without_hangs,
       servers: [

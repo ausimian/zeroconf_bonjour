@@ -280,7 +280,7 @@ defmodule Zeroconf.Bonjour.ServerTest do
         )
 
       :ok = FakeTransport.peer_send(transport, 1, err_frame)
-      assert_receive {:bonjour, ^ref1, {:error, :bad_param}}
+      assert_receive {:bonjour, ^ref1, {:terminal_error, :bad_param}}
 
       # Server sends cancel_request for ctx1 automatically.
       assert {:ok, cancel_wire} = FakeTransport.peer_recv(transport, 1)
@@ -530,7 +530,7 @@ defmodule Zeroconf.Bonjour.ServerTest do
 
       # Disconnect notifies only remaining active owner2 and rejects subsequent updates.
       :ok = FakeTransport.peer_close(transport, 1)
-      assert_receive {:forwarded, :owner2, {:bonjour, ^ref2, {:error, :closed}}}
+      assert_receive {:forwarded, :owner2, {:bonjour, ^ref2, {:terminal_error, :closed}}}
       assert_receive {:bonjour_closed, ^server, :closed}
       refute_receive {:forwarded, :owner1, _}, 50
 
@@ -591,7 +591,7 @@ defmodule Zeroconf.Bonjour.ServerTest do
         )
 
       :ok = FakeTransport.peer_send(transport, 1, err_frame)
-      assert_receive {:bonjour, ^child_ref, {:error, :bad_param}}
+      assert_receive {:bonjour, ^child_ref, {:terminal_error, :bad_param}}
 
       # Update default TXT uses TXT_RECORD_INDEX (0xFFFF_FFFF).
       assert :ok = Server.update_service_txt(server, svc_ref, <<3, "a=1">>, 0)
@@ -975,7 +975,7 @@ defmodule Zeroconf.Bonjour.ServerTest do
         )
 
       :ok = FakeTransport.peer_send(transport, 1, conflict_frame)
-      assert_receive {:bonjour, ^svc_ref, {:error, :collision}}
+      assert_receive {:bonjour, ^svc_ref, {:terminal_error, :collision}}
 
       assert {:ok, cancel_wire} = FakeTransport.peer_recv(transport, 1)
 
@@ -1079,8 +1079,8 @@ defmodule Zeroconf.Bonjour.ServerTest do
 
       :ok = FakeTransport.peer_close(transport, 1)
 
-      assert_receive {:bonjour, ^r1, {:error, :closed}}
-      assert_receive {:bonjour, ^r2, {:error, :closed}}
+      assert_receive {:bonjour, ^r1, {:terminal_error, :closed}}
+      assert_receive {:bonjour, ^r2, {:terminal_error, :closed}}
       assert_receive {:bonjour_closed, ^server, :closed}
 
       # New operations are rejected cleanly without hanging.
@@ -1107,7 +1107,7 @@ defmodule Zeroconf.Bonjour.ServerTest do
       {:ok, bad_hdr} = Header.encode(%Header{version: 99, datalen: 0, ipc_flags: 0, op: 66})
       :ok = FakeTransport.peer_push_data(transport, 1, bad_hdr)
 
-      assert_receive {:bonjour, ^r1, {:error, :closed}}
+      assert_receive {:bonjour, ^r1, {:terminal_error, :closed}}
       assert_receive {:bonjour_closed, ^server, {:framing_error, {:invalid_version, 99}}}
       assert FakeTransport.conn_closed?(transport, 1)
     end

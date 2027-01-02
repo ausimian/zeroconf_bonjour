@@ -2212,6 +2212,569 @@ defmodule Zeroconf.BonjourTest do
     end
   end
 
+  describe "terminal handle retirement and owner monitor cleanup (C11)" do
+    test "repeated terminal failures under a single long-lived owner leave zero stale handles or monitors" do
+      {zc, transport} = start_zeroconf_bonjour()
+      bonjour_server = :sys.get_state(zc).backend_state.server
+      parent = self()
+      owner = spawn_link(fn -> forward_zeroconf_loop(parent, :owner) end)
+
+      # 1. Repeated failed subtype browse_services (async_error bad_param).
+      for _ <- 1..3 do
+        assert {:ok, ref} =
+                 Zeroconf.browse_services(zc, "_http._tcp,_sub1,_sub2", owner: owner)
+
+        {:ok, wire} = FakeTransport.peer_recv(transport, 1)
+        {:ok, %Header{op: 6, client_context: ctx}, _} = Frame.decode_frame(wire)
+        assert owner_monitored?(zc, owner)
+
+        {:ok, err_wire} =
+          Frame.encode_reply(
+            {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}},
+            ctx
+          )
+
+        :ok = FakeTransport.peer_send(transport, 1, err_wire)
+
+        # Mux emits a single wire cancel when terminating the browse.
+        {:ok, cancel_wire} = FakeTransport.peer_recv(transport, 1)
+
+        assert {:ok, %Header{op: 63, client_context: ^ctx}, :cancel} =
+                 Frame.decode_frame(cancel_wire)
+
+        assert_receive {:forwarded, :owner,
+                        {:zeroconf, ^ref,
+                         {:error, %Error{reason: :daemon_error, detail: :bad_param}}}},
+                       2_000
+
+        # Late duplicate error for the retired context is ignored.
+        :ok = FakeTransport.peer_send(transport, 1, err_wire)
+
+        # Public cancel returns :not_found and emits no wire cancel.
+        assert {:error, :not_found} = Zeroconf.cancel(zc, ref)
+        assert {:error, :timeout} = FakeTransport.peer_recv(transport, 1, 30)
+        refute_receive {:forwarded, :owner, {:zeroconf, ^ref, _}}, 30
+        assert_all_layers_clean!(zc, bonjour_server, owner)
+      end
+
+      # 2. Failed watch_record (async_error bad_param).
+      assert {:ok, wr_ref} = Zeroconf.watch_record(zc, "bad.local", :txt, owner: owner)
+      {:ok, wr_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 8, client_context: wr_ctx}, _} = Frame.decode_frame(wr_wire)
+      assert owner_monitored?(zc, owner)
+
+      {:ok, wr_err} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}},
+          wr_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, wr_err)
+      {:ok, wr_cancel} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^wr_ctx}, :cancel} =
+               Frame.decode_frame(wr_cancel)
+
+      assert_receive {:forwarded, :owner,
+                      {:zeroconf, ^wr_ref,
+                       {:error, %Error{reason: :daemon_error, detail: :bad_param}}}},
+                     2_000
+
+      assert {:error, :not_found} = Zeroconf.cancel(zc, wr_ref)
+      assert {:error, :timeout} = FakeTransport.peer_recv(transport, 1, 30)
+      assert_all_layers_clean!(zc, bonjour_server, owner)
+
+      # 3. Failed watch_host (async_error bad_param).
+      assert {:ok, wh_ref} = Zeroconf.Server.watch_host(zc, "bad.local", owner: owner)
+      {:ok, wh_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 15, client_context: wh_ctx}, _} = Frame.decode_frame(wh_wire)
+      assert owner_monitored?(zc, owner)
+
+      {:ok, wh_err} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}},
+          wh_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, wh_err)
+      {:ok, wh_cancel} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^wh_ctx}, :cancel} =
+               Frame.decode_frame(wh_cancel)
+
+      assert_receive {:forwarded, :owner,
+                      {:zeroconf, ^wh_ref,
+                       {:error, %Error{reason: :daemon_error, detail: :bad_param}}}},
+                     2_000
+
+      assert {:error, :not_found} = Zeroconf.cancel(zc, wh_ref)
+      assert {:error, :timeout} = FakeTransport.peer_recv(transport, 1, 30)
+      assert_all_layers_clean!(zc, bonjour_server, owner)
+
+      # 4. Late fatal conflict on an active registered service (reg_service_reply error).
+      svc_task =
+        Task.async(fn ->
+          Zeroconf.register_service(zc,
+            name: "LateConflict",
+            type: "_http._tcp",
+            port: 4000,
+            owner: owner
+          )
+        end)
+
+      {:ok, svc_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 5, client_context: svc_ctx}, _} = Frame.decode_frame(svc_wire)
+
+      {:ok, svc_ok} =
+        Frame.encode_reply(
+          {:reg_service_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 0,
+             error: 0,
+             name: "LateConflict",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          svc_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, svc_ok)
+      assert {:ok, svc_ref, %Service{}} = Task.await(svc_task, 2_000)
+      assert owner_monitored?(zc, owner)
+
+      {:ok, svc_conflict} =
+        Frame.encode_reply(
+          {:reg_service_reply,
+           %{
+             flags: 0,
+             interface_index: 0,
+             error: Frame.err_name_conflict(),
+             name: "LateConflict",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          svc_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, svc_conflict)
+      {:ok, svc_cancel} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^svc_ctx}, :cancel} =
+               Frame.decode_frame(svc_cancel)
+
+      assert_receive {:forwarded, :owner,
+                      {:zeroconf, ^svc_ref, {:error, %Error{reason: :collision}}}},
+                     2_000
+
+      assert {:error, :not_found} = Zeroconf.cancel(zc, svc_ref)
+      assert {:error, :not_found} = Zeroconf.update_service_txt(zc, svc_ref, [{"k", "v"}])
+      assert {:error, :timeout} = FakeTransport.peer_recv(transport, 1, 30)
+      assert_all_layers_clean!(zc, bonjour_server, owner)
+
+      # 5. Late fatal error on an active registered record (async_error on reg context).
+      rec_task =
+        Task.async(fn ->
+          Zeroconf.register_alias(zc, "late-rec.local", {10, 0, 5, 1},
+            interface_index: 4,
+            owner: owner
+          )
+        end)
+
+      {:ok, rec_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 2, client_context: rec_ctx}, _} = Frame.decode_frame(rec_wire)
+
+      {:ok, rec_ok} =
+        Frame.encode_reply(
+          {:reg_record_reply, %{flags: 0, interface_index: 4, error: 0}},
+          rec_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, rec_ok)
+      assert {:ok, rec_ref} = Task.await(rec_task, 2_000)
+      assert owner_monitored?(zc, owner)
+
+      # Populate update_context too to confirm fatal retirement purges pending_updates.
+      assert :ok = Zeroconf.update_record(zc, rec_ref, <<10, 0, 5, 2>>, ttl: 60)
+      {:ok, _upd_wire} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, rec_conflict} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_name_conflict()}},
+          rec_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, rec_conflict)
+
+      assert_receive {:forwarded, :owner,
+                      {:zeroconf, ^rec_ref, {:error, %Error{reason: :collision}}}},
+                     2_000
+
+      assert {:error, :not_found} = Zeroconf.cancel(zc, rec_ref)
+      assert {:error, :not_found} = Zeroconf.update_record(zc, rec_ref, <<10, 0, 5, 3>>)
+      assert {:error, :timeout} = FakeTransport.peer_recv(transport, 1, 30)
+      assert_all_layers_clean!(zc, bonjour_server, owner)
+    end
+
+    test "shared owner with surviving handle and terminally failing handle keeps surviving handle and monitor intact" do
+      {zc, transport} = start_zeroconf_bonjour()
+      bonjour_server = :sys.get_state(zc).backend_state.server
+      parent = self()
+      owner = spawn(fn -> forward_zeroconf_loop(parent, :shared) end)
+
+      assert {:ok, ref_ok} = Zeroconf.browse_services(zc, "_http._tcp", owner: owner)
+      {:ok, wire_ok} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: ctx_ok}, _} = Frame.decode_frame(wire_ok)
+
+      assert {:ok, ref_fail} =
+               Zeroconf.browse_services(zc, "_http._tcp,_bad1,_bad2", owner: owner)
+
+      {:ok, wire_fail} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 6, client_context: ctx_fail}, _} = Frame.decode_frame(wire_fail)
+
+      # Terminally fail only ref_fail.
+      {:ok, err_fail} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}},
+          ctx_fail
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, err_fail)
+      {:ok, cancel_fail} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx_fail}, :cancel} =
+               Frame.decode_frame(cancel_fail)
+
+      assert_receive {:forwarded, :shared,
+                      {:zeroconf, ^ref_fail,
+                       {:error, %Error{reason: :daemon_error, detail: :bad_param}}}},
+                     2_000
+
+      assert {:error, :not_found} = Zeroconf.cancel(zc, ref_fail)
+      assert {:error, :timeout} = FakeTransport.peer_recv(transport, 1, 30)
+
+      # Surviving handle ref_ok and shared owner monitor remain intact.
+      zc_state = :sys.get_state(zc)
+      srv_state = :sys.get_state(bonjour_server)
+      assert Map.has_key?(zc_state.registry.refs, ref_ok)
+      refute Map.has_key?(zc_state.registry.refs, ref_fail)
+      assert map_size(zc_state.backend_state.handles) == 1
+      assert map_size(srv_state.watchers) == 1
+      assert map_size(srv_state.mux.operations) == 1
+      assert owner_monitored?(zc, owner)
+
+      # Surviving handle continues receiving browse replies normally.
+      {:ok, reply_ok} =
+        Frame.encode_reply(
+          {:browse_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 4,
+             error: 0,
+             name: "StillAlive",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          ctx_ok
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, reply_ok)
+
+      assert_receive {:forwarded, :shared,
+                      {:zeroconf, ^ref_ok, {:service_added, %Instance{name: "StillAlive"}}}},
+                     2_000
+
+      assert_receive {:forwarded, :shared, {:zeroconf, ^ref_ok, :all_for_now}}, 2_000
+
+      # Killing the shared owner still triggers automatic cancellation of ref_ok via the retained monitor.
+      Process.exit(owner, :kill)
+      {:ok, cancel_ok} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^ctx_ok}, :cancel} =
+               Frame.decode_frame(cancel_ok)
+
+      assert_all_layers_clean!(zc, bonjour_server, owner)
+    end
+
+    @tag capture_log: true
+    test "fatal daemon disconnect retires all active handles via :terminal_event and releases owner monitors" do
+      Process.flag(:trap_exit, true)
+
+      # 1. Callback-level check: disconnect_stop/2 emits :terminal_event for every active handle.
+      fake_srv = self()
+      fake_mon = make_ref()
+      h1 = make_ref()
+      h2 = make_ref()
+
+      callback_state = %Zeroconf.Bonjour{
+        server: fake_srv,
+        server_mon: fake_mon,
+        handles: %{h1 => :browse_services, h2 => :service},
+        pending: %{}
+      }
+
+      assert {:stop, {:disconnected, :closed}, closed_events,
+              %Zeroconf.Bonjour{handles: %{}, pending: %{}}} =
+               Zeroconf.Bonjour.handle_info({:bonjour_closed, fake_srv, :closed}, callback_state)
+
+      assert MapSet.new(closed_events) ==
+               MapSet.new([
+                 {:terminal_event, h1, {:error, Error.new(:disconnected, :closed)}},
+                 {:terminal_event, h2, {:error, Error.new(:disconnected, :closed)}}
+               ])
+
+      assert {:stop, {:disconnected, :killed}, down_events,
+              %Zeroconf.Bonjour{handles: %{}, pending: %{}}} =
+               Zeroconf.Bonjour.handle_info(
+                 {:DOWN, fake_mon, :process, fake_srv, :killed},
+                 callback_state
+               )
+
+      assert MapSet.new(down_events) ==
+               MapSet.new([
+                 {:terminal_event, h1, {:error, Error.new(:disconnected, :killed)}},
+                 {:terminal_event, h2, {:error, Error.new(:disconnected, :killed)}}
+               ])
+
+      # 2. Mid-disconnect {:terminal_error, :closed} retires handles and releases owner monitors immediately.
+      {zc0, transport0} = start_zeroconf_bonjour()
+      bonjour_server0 = :sys.get_state(zc0).backend_state.server
+      parent = self()
+      owner0 = spawn_link(fn -> forward_zeroconf_loop(parent, :owner0) end)
+
+      assert {:ok, ref0} = Zeroconf.browse_services(zc0, "_http._tcp", owner: owner0)
+      {:ok, _w0} = FakeTransport.peer_recv(transport0, 1)
+      assert owner_monitored?(zc0, owner0)
+
+      [backend_ref0] = Map.keys(:sys.get_state(zc0).backend_state.handles)
+      send(zc0, {:bonjour, backend_ref0, {:terminal_error, :closed}})
+
+      assert_receive {:forwarded, :owner0,
+                      {:zeroconf, ^ref0, {:error, %Error{reason: :disconnected, detail: :closed}}}},
+                     2_000
+
+      assert {:error, :not_found} = Zeroconf.cancel(zc0, ref0)
+      refute owner_monitored?(zc0, owner0)
+      assert :sys.get_state(zc0).registry.refs == %{}
+      assert :sys.get_state(zc0).registry.backend_refs == %{}
+      assert :sys.get_state(zc0).registry.monitors == %{}
+      assert :sys.get_state(zc0).registry.owners == %{}
+      assert :sys.get_state(zc0).backend_state.handles == %{}
+      assert Process.info(zc0, :monitors) == {:monitors, [{:process, bonjour_server0}]}
+      GenServer.stop(zc0)
+
+      # 3. End-to-end peer_close retires all active handles across owners once and stops Zeroconf.Server.
+      {zc1, transport1} = start_zeroconf_bonjour()
+      zc1_mon = Process.monitor(zc1)
+      owner1 = spawn_link(fn -> forward_zeroconf_loop(parent, :owner1) end)
+      owner2 = spawn_link(fn -> forward_zeroconf_loop(parent, :owner2) end)
+
+      assert {:ok, b1} = Zeroconf.browse_services(zc1, "_http._tcp", owner: owner1)
+      {:ok, _} = FakeTransport.peer_recv(transport1, 1)
+      assert {:ok, b2} = Zeroconf.watch_record(zc1, "x.local", :txt, owner: owner2)
+      {:ok, _} = FakeTransport.peer_recv(transport1, 1)
+
+      :ok = FakeTransport.peer_close(transport1, 1)
+
+      assert_receive {:forwarded, :owner1,
+                      {:zeroconf, ^b1, {:error, %Error{reason: :disconnected, detail: :closed}}}},
+                     2_000
+
+      assert_receive {:forwarded, :owner2,
+                      {:zeroconf, ^b2, {:error, %Error{reason: :disconnected, detail: :closed}}}},
+                     2_000
+
+      assert_receive {:DOWN, ^zc1_mon, :process, ^zc1, {:disconnected, :closed}}, 2_000
+      refute_receive {:forwarded, :owner1, {:zeroconf, ^b1, _}}, 30
+      refute_receive {:forwarded, :owner2, {:zeroconf, ^b2, _}}, 30
+
+      # 4. Sudden Bonjour.Server exit exercises disconnect_stop/2 with non-empty handles end-to-end.
+      {zc2, transport2} = start_zeroconf_bonjour()
+      bonjour_server2 = :sys.get_state(zc2).backend_state.server
+      zc2_mon = Process.monitor(zc2)
+      owner3 = spawn_link(fn -> forward_zeroconf_loop(parent, :owner3) end)
+
+      assert {:ok, b3} = Zeroconf.browse_services(zc2, "_ssh._tcp", owner: owner3)
+      {:ok, _} = FakeTransport.peer_recv(transport2, 1)
+      assert {:ok, w3} = Zeroconf.Server.watch_host(zc2, "box.local", owner: owner3)
+      {:ok, _} = FakeTransport.peer_recv(transport2, 1)
+
+      Process.exit(bonjour_server2, :kill)
+
+      assert_receive {:forwarded, :owner3,
+                      {:zeroconf, ^b3, {:error, %Error{reason: :disconnected, detail: :killed}}}},
+                     2_000
+
+      assert_receive {:forwarded, :owner3,
+                      {:zeroconf, ^w3, {:error, %Error{reason: :disconnected, detail: :killed}}}},
+                     2_000
+
+      assert_receive {:DOWN, ^zc2_mon, :process, ^zc2, {:disconnected, :killed}}, 2_000
+      refute_receive {:forwarded, :owner3, _}, 30
+    end
+
+    test "recoverable update_record and update_service_txt async errors keep handles active, updatable, and cancellable" do
+      {zc, transport} = start_zeroconf_bonjour()
+      bonjour_server = :sys.get_state(zc).backend_state.server
+      parent = self()
+      owner = spawn_link(fn -> forward_zeroconf_loop(parent, :b8_owner) end)
+
+      # Register a service and a standalone record under owner.
+      svc_task =
+        Task.async(fn ->
+          Zeroconf.register_service(zc,
+            name: "RecoverableSvc",
+            type: "_http._tcp",
+            port: 4000,
+            owner: owner
+          )
+        end)
+
+      {:ok, svc_wire} = FakeTransport.peer_recv(transport, 1)
+      {:ok, %Header{op: 5, client_context: svc_ctx}, _} = Frame.decode_frame(svc_wire)
+
+      {:ok, svc_ok} =
+        Frame.encode_reply(
+          {:reg_service_reply,
+           %{
+             flags: Frame.flag_add(),
+             interface_index: 0,
+             error: 0,
+             name: "RecoverableSvc",
+             regtype: "_http._tcp.",
+             domain: "local."
+           }},
+          svc_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, svc_ok)
+      assert {:ok, svc_ref, %Service{}} = Task.await(svc_task, 2_000)
+
+      rec_task =
+        Task.async(fn ->
+          Zeroconf.register_alias(zc, "recoverable.local", {10, 0, 9, 1},
+            interface_index: 4,
+            owner: owner
+          )
+        end)
+
+      {:ok, rec_wire} = FakeTransport.peer_recv(transport, 1)
+
+      {:ok, %Header{op: 2, reg_index: rec_idx, client_context: rec_ctx}, _} =
+        Frame.decode_frame(rec_wire)
+
+      {:ok, rec_ok} =
+        Frame.encode_reply(
+          {:reg_record_reply, %{flags: 0, interface_index: 4, error: 0}},
+          rec_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, rec_ok)
+      assert {:ok, rec_ref} = Task.await(rec_task, 2_000)
+
+      # Trigger async errors on both update_service_txt and update_record.
+      assert :ok = Zeroconf.update_service_txt(zc, svc_ref, [{"ver", "bad"}])
+      {:ok, txt_wire1} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 11, client_context: ^svc_ctx, reg_index: 0xFFFF_FFFF}, _} =
+               Frame.decode_frame(txt_wire1)
+
+      assert :ok = Zeroconf.update_record(zc, rec_ref, <<10, 0, 9, 2>>, ttl: 60)
+      {:ok, upd_wire1} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 11, client_context: upd_ctx, reg_index: ^rec_idx}, _} =
+               Frame.decode_frame(upd_wire1)
+
+      {:ok, svc_err} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: Frame.err_bad_param()}},
+          svc_ctx
+        )
+
+      {:ok, rec_err} =
+        Frame.encode_reply(
+          {:async_error, %{flags: 0, interface_index: 0, error: -65_539}},
+          upd_ctx
+        )
+
+      :ok = FakeTransport.peer_send(transport, 1, svc_err <> rec_err)
+
+      assert_receive {:forwarded, :b8_owner,
+                      {:zeroconf, ^svc_ref,
+                       {:error, %Error{reason: :daemon_error, detail: :bad_param}}}},
+                     2_000
+
+      assert_receive {:forwarded, :b8_owner,
+                      {:zeroconf, ^rec_ref,
+                       {:error, %Error{reason: :daemon_error, detail: :no_memory}}}},
+                     2_000
+
+      # Both handles and the owner monitor remain active across all layers.
+      zc_state = :sys.get_state(zc)
+      srv_state = :sys.get_state(bonjour_server)
+      assert Map.has_key?(zc_state.registry.refs, svc_ref)
+      assert Map.has_key?(zc_state.registry.refs, rec_ref)
+      assert map_size(zc_state.backend_state.handles) == 2
+      assert map_size(srv_state.watchers) == 2
+      assert map_size(srv_state.mux.operations) == 2
+      assert owner_monitored?(zc, owner)
+
+      # Both handles remain usable for subsequent updates.
+      assert :ok = Zeroconf.update_service_txt(zc, svc_ref, [{"ver", "2"}])
+      {:ok, txt_wire2} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 11, client_context: ^svc_ctx, reg_index: 0xFFFF_FFFF},
+              {:update_record, %{rdata: <<5, "ver=2">>}}} = Frame.decode_frame(txt_wire2)
+
+      assert :ok = Zeroconf.update_record(zc, rec_ref, <<10, 0, 9, 3>>, ttl: 120)
+      {:ok, upd_wire2} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 11, client_context: ^upd_ctx, reg_index: ^rec_idx},
+              {:update_record, %{rdata: <<10, 0, 9, 3>>, ttl: 120}}} =
+               Frame.decode_frame(upd_wire2)
+
+      # Both handles remain cleanly cancellable.
+      assert :ok = Zeroconf.cancel(zc, svc_ref)
+      {:ok, svc_cancel} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 63, client_context: ^svc_ctx}, :cancel} =
+               Frame.decode_frame(svc_cancel)
+
+      assert :ok = Zeroconf.cancel(zc, rec_ref)
+      {:ok, rec_remove} = FakeTransport.peer_recv(transport, 1)
+
+      assert {:ok, %Header{op: 3, reg_index: ^rec_idx}, {:remove_record, _}} =
+               Frame.decode_frame(rec_remove)
+
+      assert_all_layers_clean!(zc, bonjour_server, owner)
+    end
+  end
+
+  defp owner_monitored?(zc, owner) do
+    {:monitors, monitors} = Process.info(zc, :monitors)
+    {:process, owner} in monitors
+  end
+
+  defp assert_all_layers_clean!(zc, bonjour_server, owner) do
+    zc_state = :sys.get_state(zc)
+    srv_state = :sys.get_state(bonjour_server)
+
+    assert zc_state.registry.refs == %{}
+    assert zc_state.registry.backend_refs == %{}
+    assert zc_state.registry.monitors == %{}
+    assert zc_state.registry.owners == %{}
+    assert zc_state.backend_state.handles == %{}
+    assert srv_state.watchers == %{}
+    assert srv_state.mux.operations == %{}
+    assert srv_state.mux.op_order == []
+    assert srv_state.mux.refs == %{}
+    assert srv_state.mux.records == %{}
+    assert srv_state.mux.claims == []
+    assert srv_state.mux.pending_updates == %{}
+    refute owner_monitored?(zc, owner)
+    assert Process.info(zc, :monitors) == {:monitors, [{:process, bonjour_server}]}
+  end
+
   defp wait_for_pending_grace(_zc, 0), do: flunk("grace timer id never recorded")
 
   defp wait_for_pending_grace(zc, attempts) do

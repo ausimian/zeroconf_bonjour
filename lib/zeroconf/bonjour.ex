@@ -708,13 +708,24 @@ defmodule Zeroconf.Bonjour do
     end
   end
 
+  defp handle_active_bonjour(ref, {:terminal_error, reason}, state) do
+    case Map.pop(state.handles, ref) do
+      {nil, _handles} ->
+        {:ok, [], state}
+
+      {_kind, next_handles} ->
+        event = {:terminal_event, ref, {:error, to_error(reason)}}
+        {:ok, [event], %{state | handles: next_handles}}
+    end
+  end
+
   defp handle_active_bonjour(ref, {:error, :closed}, state) do
     case Map.pop(state.handles, ref) do
       {nil, _handles} ->
         {:ok, [], state}
 
       {_kind, next_handles} ->
-        event = {:event, ref, {:error, Error.new(:disconnected, :closed)}}
+        event = {:terminal_event, ref, {:error, Error.new(:disconnected, :closed)}}
         {:ok, [event], %{state | handles: next_handles}}
     end
   end
@@ -768,9 +779,10 @@ defmodule Zeroconf.Bonjour do
   defp handle_pending_bonjour(
          ref,
          %{kind: :register_service, timer_ref: timer_ref},
-         {:error, reason},
+         {err_tag, reason},
          state
-       ) do
+       )
+       when err_tag in [:error, :terminal_error] do
     cancel_timer_safe(timer_ref)
     next_state = %{state | pending: Map.delete(state.pending, ref)}
     {:ok, [{:pending_reply, ref, {:error, to_publish_error(reason)}}], next_state}
@@ -796,9 +808,10 @@ defmodule Zeroconf.Bonjour do
   defp handle_pending_bonjour(
          ref,
          %{kind: :register_record, timer_ref: timer_ref},
-         {:error, reason},
+         {err_tag, reason},
          state
-       ) do
+       )
+       when err_tag in [:error, :terminal_error] do
     cancel_timer_safe(timer_ref)
     next_state = %{state | pending: Map.delete(state.pending, ref)}
     {:ok, [{:pending_reply, ref, {:error, to_publish_error(reason)}}], next_state}
@@ -822,12 +835,12 @@ defmodule Zeroconf.Bonjour do
   defp handle_pending_bonjour(
          ref,
          %{kind: :resolve_service, latest: latest, grace_timer: grace_timer},
-         {:error, reason},
+         {err_tag, reason},
          state
        )
-       when is_nil(latest) or reason == :closed do
+       when err_tag in [:error, :terminal_error] and (is_nil(latest) or reason == :closed) do
     cancel_timer_safe(grace_timer)
-    safe_cancel_async(state.server, ref)
+    if err_tag == :error, do: safe_cancel_async(state.server, ref)
 
     {:ok, [{:pending_reply, ref, {:error, to_error(reason)}}],
      %{state | pending: Map.delete(state.pending, ref)}}
@@ -836,11 +849,12 @@ defmodule Zeroconf.Bonjour do
   defp handle_pending_bonjour(
          ref,
          %{kind: :resolve_service, instance: instance, latest: latest, grace_timer: grace_timer},
-         {:error, _reason},
+         {err_tag, _reason},
          state
-       ) do
+       )
+       when err_tag in [:error, :terminal_error] do
     cancel_timer_safe(grace_timer)
-    safe_cancel_async(state.server, ref)
+    if err_tag == :error, do: safe_cancel_async(state.server, ref)
     result = build_resolved_service(instance, latest)
     {:ok, [{:pending_reply, ref, result}], %{state | pending: Map.delete(state.pending, ref)}}
   end
@@ -878,10 +892,11 @@ defmodule Zeroconf.Bonjour do
   defp handle_pending_bonjour(
          ref,
          %{kind: :resolve_address},
-         {:error, reason},
+         {err_tag, reason},
          state
-       ) do
-    safe_cancel_async(state.server, ref)
+       )
+       when err_tag in [:error, :terminal_error] do
+    if err_tag == :error, do: safe_cancel_async(state.server, ref)
 
     {:ok, [{:pending_reply, ref, {:error, to_error(reason)}}],
      %{state | pending: Map.delete(state.pending, ref)}}
@@ -1122,7 +1137,7 @@ defmodule Zeroconf.Bonjour do
     events =
       handles
       |> Map.keys()
-      |> Enum.map(&{:event, &1, {:error, err}})
+      |> Enum.map(&{:terminal_event, &1, {:error, err}})
 
     {:stop, {:disconnected, reason}, events, %{state | handles: %{}, pending: %{}}}
   end
