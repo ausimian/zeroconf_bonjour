@@ -599,6 +599,19 @@ defmodule Zeroconf.Bonjour do
     end
   end
 
+  def handle_info({:bonjour_resolve_grace_tick, ref, timer_id}, %__MODULE__{} = state) do
+    case Map.fetch(state.pending, ref) do
+      {:ok, %{kind: :resolve_service, latest: reply, grace_timer_id: ^timer_id} = entry}
+      when not is_nil(reply) ->
+        Server.sync_notify(state.server, self(), {:bonjour_resolve_grace, ref, timer_id})
+        updated = %{entry | grace_timer: nil}
+        {:ok, [], %{state | pending: Map.put(state.pending, ref, updated)}}
+
+      _other ->
+        {:ok, [], state}
+    end
+  end
+
   def handle_info({:bonjour_resolve_grace, ref, timer_id}, %__MODULE__{} = state) do
     case Map.fetch(state.pending, ref) do
       {:ok,
@@ -888,7 +901,7 @@ defmodule Zeroconf.Bonjour do
         Server.sync_notify(state.server, self(), grace_msg)
         nil
       else
-        Process.send_after(self(), grace_msg, grace_ms)
+        Process.send_after(self(), {:bonjour_resolve_grace_tick, ref, grace_timer_id}, grace_ms)
       end
 
     updated_entry = %{

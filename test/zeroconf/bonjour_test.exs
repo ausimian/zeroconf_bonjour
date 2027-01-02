@@ -1896,7 +1896,8 @@ defmodule Zeroconf.BonjourTest do
       :ok = FakeTransport.peer_send(transport, 1, reply2)
       wait_for_new_grace_id(zc, pending_ref, stale_timer_id, 40)
 
-      # Inject the stale timer message from reply1; it MUST be ignored.
+      # Inject stale tick and barrier messages from reply1; both MUST be ignored.
+      send(zc, {:bonjour_resolve_grace_tick, pending_ref, stale_timer_id})
       send(zc, {:bonjour_resolve_grace, pending_ref, stale_timer_id})
       assert Map.has_key?(:sys.get_state(zc).backend_state.pending, pending_ref)
 
@@ -2009,37 +2010,43 @@ defmodule Zeroconf.BonjourTest do
       remaining_timer = Process.read_timer(t2)
       assert remaining_timer == false or remaining_timer <= 45
 
+      # Stale tick is ignored; matching tick routes through Server.sync_notify/3 before completing.
+      assert {:ok, [], ^state2_after} =
+               Zeroconf.Bonjour.handle_info(
+                 {:bonjour_resolve_grace_tick, ref2, make_ref()},
+                 state2_after
+               )
+
+      assert {:ok, [], state2_after_tick} =
+               Zeroconf.Bonjour.handle_info(
+                 {:bonjour_resolve_grace_tick, ref2, tid2},
+                 state2_after
+               )
+
+      assert %{grace_timer: nil, grace_timer_id: ^tid2} = state2_after_tick.pending[ref2]
+
+      assert_receive {:"$gen_cast",
+                      {:sync_notify, ^test_pid, {:bonjour_resolve_grace, ^ref2, ^tid2}}}
+
       assert {:ok, [{:pending_reply, ^ref2, {:value, %Service{txt: [{"ver", "1"}], port: 631}}}],
               state2_done} =
-               Zeroconf.Bonjour.handle_info({:bonjour_resolve_grace, ref2, tid2}, state2_after)
+               Zeroconf.Bonjour.handle_info(
+                 {:bonjour_resolve_grace, ref2, tid2},
+                 state2_after_tick
+               )
 
       assert state2_done.pending == %{}
       assert_receive {:"$gen_cast", {:cancel, ^ref2}}
 
       # 3. End-to-end interleaved-burst regression: single transport read containing
-      # ver=1 (MoreComing), 600 interleaved browse frames, and final ver=2 under grace_ms == 0
-      # ALWAYS returns ver=2 because sync_notify is ordered strictly after the current read.
+      # ver=1 (MoreComing), 600 interleaved browse frames, and final ver=2 under both
+      # grace_ms == 0 (now + 10) and grace_ms > 0 (now + 43 -> 3 ms tick firing mid-burst)
+      # ALWAYS returns ver=2 because both paths go through Server.sync_notify/3.
       {zc, transport} = start_zeroconf_bonjour()
 
       {:ok, browse_ref} = Zeroconf.browse_services(zc, "_http._tcp")
       {:ok, browse_wire} = FakeTransport.peer_recv(transport, 1)
       {:ok, %Header{op: 6, client_context: browse_ctx}, _} = Frame.decode_frame(browse_wire)
-
-      task = Task.async(fn -> Zeroconf.resolve_service(zc, inst, timeout: 2_000) end)
-
-      {:ok, res_wire} = FakeTransport.peer_recv(transport, 1)
-      {:ok, %Header{op: 7, client_context: res_ctx}, {:resolve, _}} = Frame.decode_frame(res_wire)
-
-      # Tighten Bonjour's resolve deadline so resolve_grace_ms/1 returns 0 deterministically
-      # without risking core's 2_000 ms call deadline under CI load.
-      :sys.replace_state(zc, fn st ->
-        [{pending_ref, entry}] = Map.to_list(st.backend_state.pending)
-        tight_entry = %{entry | deadline: System.monotonic_time(:millisecond) + 10}
-        %{st | backend_state: %{st.backend_state | pending: %{pending_ref => tight_entry}}}
-      end)
-
-      {:ok, f1} = Frame.encode_reply({:resolve_reply, reply1}, res_ctx)
-      {:ok, f2} = Frame.encode_reply({:resolve_reply, reply2}, res_ctx)
 
       {:ok, browse_frame} =
         Frame.encode_reply(
@@ -2055,16 +2062,43 @@ defmodule Zeroconf.BonjourTest do
           browse_ctx
         )
 
-      interleaved = IO.iodata_to_binary([f1, :binary.copy(browse_frame, 600), f2])
-      :ok = FakeTransport.peer_send(transport, 1, interleaved)
+      noise_frames = :binary.copy(browse_frame, 600)
 
-      assert {:ok, %Service{txt: [{"ver", "2"}], port: 631, interface_index: 4}} =
-               Task.await(task, 2_000)
+      for remaining_budget_ms <- [10, 43] do
+        task = Task.async(fn -> Zeroconf.resolve_service(zc, inst, timeout: 2_000) end)
 
-      {:ok, cancel_res} = FakeTransport.peer_recv(transport, 1)
+        {:ok, res_wire} = FakeTransport.peer_recv(transport, 1)
 
-      assert {:ok, %Header{op: 63, client_context: ^res_ctx}, :cancel} =
-               Frame.decode_frame(cancel_res)
+        {:ok, %Header{op: 7, client_context: res_ctx}, {:resolve, _}} =
+          Frame.decode_frame(res_wire)
+
+        # Tighten Bonjour's resolve deadline so resolve_grace_ms/1 returns 0 (for 10 ms)
+        # or 3 ms (for 43 ms) deterministically without risking core's 2_000 ms call deadline.
+        :sys.replace_state(zc, fn st ->
+          [{pending_ref, entry}] = Map.to_list(st.backend_state.pending)
+
+          tight_entry = %{
+            entry
+            | deadline: System.monotonic_time(:millisecond) + remaining_budget_ms
+          }
+
+          %{st | backend_state: %{st.backend_state | pending: %{pending_ref => tight_entry}}}
+        end)
+
+        {:ok, f1} = Frame.encode_reply({:resolve_reply, reply1}, res_ctx)
+        {:ok, f2} = Frame.encode_reply({:resolve_reply, reply2}, res_ctx)
+
+        interleaved = IO.iodata_to_binary([f1, noise_frames, f2])
+        :ok = FakeTransport.peer_send(transport, 1, interleaved)
+
+        assert {:ok, %Service{txt: [{"ver", "2"}], port: 631, interface_index: 4}} =
+                 Task.await(task, 2_000)
+
+        {:ok, cancel_res} = FakeTransport.peer_recv(transport, 1)
+
+        assert {:ok, %Header{op: 63, client_context: ^res_ctx}, :cancel} =
+                 Frame.decode_frame(cancel_res)
+      end
 
       assert :ok = Zeroconf.cancel(zc, browse_ref)
       {:ok, _cancel_browse} = FakeTransport.peer_recv(transport, 1)
