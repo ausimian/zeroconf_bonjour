@@ -29,6 +29,7 @@ defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
 
   def transport(daemon), do: GenServer.call(daemon, :transport)
   def active_count(daemon), do: GenServer.call(daemon, :active_count)
+  def main_conn_id(daemon), do: GenServer.call(daemon, :main_conn_id)
   def put_script(daemon, key, value), do: GenServer.call(daemon, {:put_script, key, value})
 
   def push_event(daemon, ctx_token, event) do
@@ -88,8 +89,21 @@ defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
     {:reply, map_size(state.active_ops) + map_size(state.active_records), state}
   end
 
+  def handle_call(:main_conn_id, _from, state) do
+    {:reply, state.main_conn_id, state}
+  end
+
   def handle_call({:put_script, key, value}, _from, state) do
     {:reply, :ok, %{state | scripts: Map.put(state.scripts, key, value)}}
+  end
+
+  def handle_call({:push_event, {:conn, conn_id, client_context}, event}, _from, state) do
+    if is_integer(conn_id) and conn_id == state.main_conn_id do
+      {:ok, wire} = encode_discovery_reply(client_context, event)
+      _ = FakeTransport.peer_send(state.transport, conn_id, wire)
+    end
+
+    {:reply, :ok, state}
   end
 
   def handle_call({:push_event, client_context, event}, _from, state) do
@@ -205,9 +219,12 @@ defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
         _from,
         state
       ) do
-    base_type = req.regtype |> String.split(",", parts: 2) |> hd() |> ensure_dot()
-    domain = ensure_dot(req.domain)
-    send_reg_service_ok(state.transport, conn_id, ctx, req.name, base_type, domain)
+    if Map.has_key?(state.deframers, conn_id) do
+      base_type = req.regtype |> String.split(",", parts: 2) |> hd() |> ensure_dot()
+      domain = ensure_dot(req.domain)
+      send_reg_service_ok(state.transport, conn_id, ctx, req.name, base_type, domain)
+    end
+
     {:reply, :ok, state}
   end
 
@@ -222,7 +239,8 @@ defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
 
     next = %{
       state
-      | active_ops: %{},
+      | main_conn_id: nil,
+        active_ops: %{},
         active_records: %{},
         record_ctx_to_index: %{},
         service_meta: %{}
@@ -242,6 +260,7 @@ defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
       state
       |> drop_conn_ops(conn_id)
       |> Map.update!(:deframers, &Map.delete(&1, conn_id))
+      |> maybe_clear_main_conn(conn_id)
 
     {:noreply, next}
   end
@@ -354,8 +373,7 @@ defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
 
   defp dispatch_request(conn_id, %Header{client_context: ctx}, {:resolve, req}, state) do
     state = put_op(state, ctx, conn_id, :resolve)
-    key = {:resolve_service, req.name, trim_dot(req.regtype)}
-    {script, next_state} = pop_script(state, key)
+    {script, next_state} = pop_resolve_service_script(state, req)
 
     case script do
       {:ok, {:stall, notify_pid}} ->
@@ -382,6 +400,23 @@ defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
   end
 
   defp dispatch_request(_conn_id, _hdr, _other, state), do: state
+
+  defp pop_resolve_service_script(state, req) do
+    norm_type = trim_dot(req.regtype)
+    norm_domain = normalize_domain(req.domain)
+    req_if = req.interface_index
+
+    case pop_script(state, {:resolve_service, req.name, norm_type, norm_domain, req_if}) do
+      {{:ok, _} = hit, next_state} ->
+        {hit, next_state}
+
+      {:default, next_state} when req_if != 0 ->
+        pop_script(next_state, {:resolve_service, req.name, norm_type, norm_domain, 0})
+
+      {:default, next_state} ->
+        {:default, next_state}
+    end
+  end
 
   # ---------------------------------------------------------------------------
   # Request reply helpers
@@ -459,7 +494,8 @@ defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
         ctx
       )
 
-    :ok = FakeTransport.peer_send(transport, conn_id, wire)
+    _ = FakeTransport.peer_send(transport, conn_id, wire)
+    :ok
   end
 
   defp reply_reg_record(conn_id, ctx, reg_index, req, state) do
@@ -885,17 +921,26 @@ defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
     end
   end
 
+  defp maybe_clear_main_conn(%{main_conn_id: conn_id} = state, conn_id),
+    do: %{state | main_conn_id: nil}
+
+  defp maybe_clear_main_conn(state, _conn_id), do: state
+
   defp parse_ipv4_arpa(prefix) do
     case prefix |> String.split(".") |> Enum.reverse() |> Enum.map(&Integer.parse/1) do
-      [{a, ""}, {b, ""}, {c, ""}, {d, ""}] -> {:ok, {a, b, c, d}}
-      _other -> :error
+      [{a, ""}, {b, ""}, {c, ""}, {d, ""}]
+      when a in 0..255 and b in 0..255 and c in 0..255 and d in 0..255 ->
+        {:ok, {a, b, c, d}}
+
+      _other ->
+        :error
     end
   end
 
   defp parse_ipv6_arpa(prefix) do
     nibbles = prefix |> String.split(".") |> Enum.reverse()
 
-    if length(nibbles) == 32 do
+    if length(nibbles) == 32 and Enum.all?(nibbles, &hex_nibble?/1) do
       words =
         nibbles
         |> Enum.chunk_every(4)
@@ -906,6 +951,13 @@ defmodule Zeroconf.Bonjour.Contract.FakeDaemon do
       :error
     end
   end
+
+  defp hex_nibble?(<<c>>) when c in ?0..?9 or c in ?a..?f or c in ?A..?F, do: true
+  defp hex_nibble?(_other), do: false
+
+  defp normalize_domain(nil), do: "local"
+  defp normalize_domain(""), do: "local"
+  defp normalize_domain(domain), do: trim_dot(domain)
 
   defp encode_wire_name(hostname) do
     hostname

@@ -61,7 +61,7 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
           {:error, reason}
       end
     else
-      case Zeroconf.start_link(backend: Zeroconf.Bonjour, backend_opts: backend_opts) do
+      case start_unsupervised(backend_opts) do
         {:ok, zc} ->
           {:ok, %{zc: zc, supervisor: nil, daemon: daemon}}
 
@@ -100,8 +100,8 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
   end
 
   @impl Zeroconf.Contract.Fixture
-  def capture_handle(%{zc: zc}, ref) when is_reference(ref) do
-    {:captured, lookup_client_context!(zc, ref)}
+  def capture_handle(%{zc: zc, daemon: daemon}, ref) when is_reference(ref) do
+    {:captured, FakeDaemon.main_conn_id(daemon), lookup_client_context!(zc, ref)}
   end
 
   @impl Zeroconf.Contract.Fixture
@@ -115,8 +115,12 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
   end
 
   @impl Zeroconf.Contract.Fixture
-  def script_resolve_service(%{daemon: daemon}, %Instance{name: name, type: type}, response) do
-    FakeDaemon.put_script(daemon, {:resolve_service, name, trim_dot(type)}, response)
+  def script_resolve_service(%{daemon: daemon}, %Instance{} = inst, response) do
+    key =
+      {:resolve_service, inst.name, trim_dot(inst.type), normalize_domain(inst.domain),
+       inst.interface_index}
+
+    FakeDaemon.put_script(daemon, key, response)
   end
 
   @impl Zeroconf.Contract.Fixture
@@ -145,12 +149,12 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
   end
 
   @impl Zeroconf.Contract.Fixture
-  def script_stalled_resolve_service(
-        %{daemon: daemon},
-        %Instance{name: name, type: type},
-        notify_pid
-      ) do
-    FakeDaemon.put_script(daemon, {:resolve_service, name, trim_dot(type)}, {:stall, notify_pid})
+  def script_stalled_resolve_service(%{daemon: daemon}, %Instance{} = inst, notify_pid) do
+    key =
+      {:resolve_service, inst.name, trim_dot(inst.type), normalize_domain(inst.domain),
+       inst.interface_index}
+
+    FakeDaemon.put_script(daemon, key, {:stall, notify_pid})
   end
 
   @impl Zeroconf.Contract.Fixture
@@ -175,8 +179,8 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
   end
 
   @impl Zeroconf.Contract.Fixture
-  def emit_event(%{daemon: daemon}, {:captured, client_context}, event) do
-    FakeDaemon.push_event(daemon, client_context, event)
+  def emit_event(%{daemon: daemon}, {:captured, conn_id, client_context}, event) do
+    FakeDaemon.push_event(daemon, {:conn, conn_id, client_context}, event)
   end
 
   def emit_event(%{zc: zc, daemon: daemon}, ref, event) when is_reference(ref) do
@@ -270,6 +274,23 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
     MapSet.union(op_refs, rec_refs) |> MapSet.size()
   end
 
+  defp start_unsupervised(backend_opts) do
+    prev_trap = Process.flag(:trap_exit, true)
+
+    try do
+      case Zeroconf.start_link(backend: Zeroconf.Bonjour, backend_opts: backend_opts) do
+        {:ok, zc} ->
+          {:ok, zc}
+
+        {:error, reason} ->
+          flush_supervisor_exit(reason)
+          {:error, reason}
+      end
+    after
+      Process.flag(:trap_exit, prev_trap)
+    end
+  end
+
   defp start_supervised(children) do
     prev_trap = Process.flag(:trap_exit, true)
 
@@ -299,6 +320,10 @@ defmodule Zeroconf.Bonjour.Contract.FakeFixture do
     do: reason
 
   defp unwrap_supervisor_error(reason), do: reason
+
+  defp normalize_domain(nil), do: "local"
+  defp normalize_domain(""), do: "local"
+  defp normalize_domain(domain), do: trim_dot(domain)
 
   defp trim_dot(str), do: String.trim_trailing(str, ".")
 end

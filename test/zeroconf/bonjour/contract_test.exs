@@ -7,7 +7,7 @@ defmodule Zeroconf.Bonjour.ContractTest do
 
   alias Zeroconf.Bonjour.Contract.{FakeFixture, LiveFixture}
   alias Zeroconf.Contract.Helpers
-  alias Zeroconf.{Error, Record}
+  alias Zeroconf.{Error, Instance, Record}
 
   describe "Bonjour contract fixture regressions" do
     test "FakeDaemon handles {:address_removed, ip, ifi} and query_record {:error, reason} cleanly" do
@@ -146,6 +146,163 @@ defmodule Zeroconf.Bonjour.ContractTest do
                |> Zeroconf.query_record("7.2.0.192.in-addr.arpa", :ptr, timeout: 200)
                |> Enum.take(1)
 
+      Helpers.assert_clean_state(FakeFixture, ctx)
+    end
+
+    @tag :capture_log
+    test "captured events from before disconnect do not reach unrelated subscribers after restart" do
+      {:ok, ctx} = FakeFixture.start_server(supervised: true)
+      on_exit(fn -> FakeFixture.stop_server(ctx) end)
+
+      assert {:ok, old_ref} = Zeroconf.browse_services(ctx.zc, "_http._tcp", into: self())
+      old_token = FakeFixture.capture_handle(ctx, old_ref)
+
+      :ok = FakeFixture.disconnect(ctx, :connection_lost)
+      assert_receive {^old_ref, {:error, %Error{reason: :disconnected}}}, 1_000
+
+      Helpers.wait_until(fn ->
+        case Supervisor.which_children(ctx.supervisor) do
+          [{_, pid, :worker, _}] when is_pid(pid) and pid != ctx.zc -> Process.alive?(pid)
+          _other -> false
+        end
+      end)
+
+      [{_, new_zc, :worker, _}] = Supervisor.which_children(ctx.supervisor)
+      assert {:ok, new_ref} = Zeroconf.browse_services(new_zc, "_http._tcp", into: self())
+
+      ghost = %Instance{
+        name: "StaleConn",
+        type: "_http._tcp",
+        domain: "local",
+        interface_index: 2
+      }
+
+      :ok = FakeFixture.emit_event(ctx, old_token, {:service_added, ghost})
+
+      refute_receive {^new_ref, _}, 80
+      assert :ok = Zeroconf.cancel(new_zc, new_ref)
+      Helpers.assert_clean_state(FakeFixture, %{ctx | zc: new_zc})
+    end
+
+    @tag :capture_log
+    test "releasing a stalled registration after disconnect does not crash FakeDaemon" do
+      {:ok, ctx} = FakeFixture.start_server(supervised: true)
+      on_exit(fn -> FakeFixture.stop_server(ctx) end)
+
+      :ok = FakeFixture.script_stalled_register_service(ctx, "DiscReg", self())
+
+      caller =
+        spawn(fn ->
+          Zeroconf.register_service(ctx.zc, name: "DiscReg", type: "_http._tcp", port: 4125)
+        end)
+
+      mon = Process.monitor(caller)
+      assert_receive {:stalled_registration, stall_token}, 2_000
+
+      :ok = FakeFixture.disconnect(ctx, :connection_lost)
+      assert_receive {:DOWN, ^mon, :process, ^caller, _}, 2_000
+
+      Helpers.wait_until(fn ->
+        case Supervisor.which_children(ctx.supervisor) do
+          [{_, pid, :worker, _}] when is_pid(pid) and pid != ctx.zc -> Process.alive?(pid)
+          _other -> false
+        end
+      end)
+
+      [{_, new_zc, :worker, _}] = Supervisor.which_children(ctx.supervisor)
+      assert :ok = FakeFixture.release_stalled_registration(ctx, stall_token)
+      assert Process.alive?(ctx.daemon)
+      assert Process.alive?(new_zc)
+      Helpers.assert_clean_state(FakeFixture, %{ctx | zc: new_zc})
+    end
+
+    test "service resolution scripts isolate identically named instances across interfaces and domains" do
+      {:ok, ctx} = FakeFixture.start_server([])
+      on_exit(fn -> FakeFixture.stop_server(ctx) end)
+
+      inst_if2 = %Instance{name: "Same", type: "_http._tcp", domain: "local", interface_index: 2}
+      inst_if5 = %Instance{name: "Same", type: "_http._tcp", domain: "local", interface_index: 5}
+
+      inst_corp = %Instance{
+        name: "Same",
+        type: "_http._tcp",
+        domain: "corp.local",
+        interface_index: 2
+      }
+
+      :ok =
+        FakeFixture.script_resolve_service(
+          ctx,
+          inst_if2,
+          {:ok, %{host: "if2.local", port: 8002, txt: [], interface_index: 2}}
+        )
+
+      :ok =
+        FakeFixture.script_resolve_service(
+          ctx,
+          inst_if5,
+          {:ok, %{host: "if5.local", port: 8005, txt: [], interface_index: 5}}
+        )
+
+      assert {:error, %Error{reason: :timeout}} =
+               Zeroconf.resolve_service(ctx.zc, inst_corp, timeout: 40)
+
+      assert {:ok, %Zeroconf.Service{host: "if2.local", port: 8002, interface_index: 2}} =
+               Zeroconf.resolve_service(ctx.zc, inst_if2, timeout: 500)
+
+      assert {:ok, %Zeroconf.Service{host: "if5.local", port: 8005, interface_index: 5}} =
+               Zeroconf.resolve_service(ctx.zc, inst_if5, timeout: 500)
+
+      Helpers.assert_clean_state(FakeFixture, ctx)
+    end
+
+    test "unsupervised startup failure returns {:error, %Error{}} to a default trap_exit: false caller" do
+      parent = self()
+
+      worker =
+        spawn(fn ->
+          {:links, links_before} = Process.info(self(), :links)
+          result = FakeFixture.start_server(extra_backend_opts: [unknown_opt: true])
+          {:links, links_after} = Process.info(self(), :links)
+          send(parent, {:start_result, result, links_before, links_after})
+        end)
+
+      mon = Process.monitor(worker)
+
+      assert_receive {:start_result,
+                      {:error,
+                       %Error{reason: :invalid_option, detail: {:unknown_option, :unknown_opt}}},
+                      links_before, links_after},
+                     2_000
+
+      assert MapSet.new(links_after) == MapSet.new(links_before)
+      assert_receive {:DOWN, ^mon, :process, ^worker, :normal}, 1_000
+    end
+
+    test "malformed 32-label *.ip6.arpa PTR query falls back cleanly without crashing FakeDaemon" do
+      {:ok, ctx} = FakeFixture.start_server([])
+      on_exit(fn -> FakeFixture.stop_server(ctx) end)
+
+      bad_ip6_name = String.duplicate("z.", 32) <> "ip6.arpa"
+      ptr_rdata = <<3, "bad", 5, "local", 0>>
+
+      rec = %Record{
+        name: bad_ip6_name,
+        type: :ptr,
+        class: :in,
+        rdata: ptr_rdata,
+        ttl: 120,
+        interface_index: 2
+      }
+
+      :ok = FakeFixture.script_query_record(ctx, bad_ip6_name, :ptr, [{:record_added, rec}])
+
+      assert [^rec] =
+               ctx.zc
+               |> Zeroconf.query_record(bad_ip6_name, :ptr, timeout: 200)
+               |> Enum.take(1)
+
+      assert Process.alive?(ctx.daemon)
       Helpers.assert_clean_state(FakeFixture, ctx)
     end
   end
