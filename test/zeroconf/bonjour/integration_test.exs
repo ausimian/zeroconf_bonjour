@@ -469,10 +469,10 @@ defmodule Zeroconf.Bonjour.IntegrationTest do
 
       on_exit(fn -> if Process.alive?(owner), do: send(owner, :stop) end)
 
-      # Multiple subtypes in a DNS-SD browse regtype are rejected asynchronously by
+      # Malformed domains (empty label) are rejected asynchronously by
       # mDNSResponder with kDNSServiceErr_BadParam (-65540).
       assert {:ok, ref} =
-               Zeroconf.browse_services(zc, "_http._tcp,_sub1,_sub2", into: owner)
+               Zeroconf.browse_services(zc, "_http._tcp", domain: "bad..domain", into: owner)
 
       assert_receive {:owner_event, ^ref,
                       {:error, %Zeroconf.Error{reason: :daemon_error, detail: :bad_param}}},
@@ -647,6 +647,125 @@ defmodule Zeroconf.Bonjour.IntegrationTest do
       assert map_size(:sys.get_state(bonjour_server).watchers) == 1
 
       assert :ok = Zeroconf.cancel(zc, reg_ref)
+      assert :sys.get_state(zc).backend_state.handles == %{}
+      assert :sys.get_state(bonjour_server).mux.operations == %{}
+      assert :sys.get_state(bonjour_server).watchers == %{}
+    end
+
+    test "filters live mDNSResponder browse_services by portable :subtype, reports base Instance.type, and supports resolve_service + cancel" do
+      zc = start_supervised!({Zeroconf, backend: Zeroconf.Bonjour})
+      bonjour_server = :sys.get_state(zc).backend_state.server
+      token = unique_token()
+      base_type = "_zcb#{token}._tcp"
+      svc_admin = "ZCB Sub Admin #{token}"
+      svc_plain = "ZCB Sub Plain #{token}"
+      svc_other = "ZCB Sub Other #{token}"
+      admin_txt = [{"role", "admin"}]
+
+      assert {:ok, reg_admin, %Service{type: ^base_type, subtypes: ["_admin"]}} =
+               Zeroconf.register_service(zc,
+                 name: svc_admin,
+                 type: base_type,
+                 port: 41_244,
+                 txt: admin_txt,
+                 subtypes: ["_admin"],
+                 domain: "local"
+               )
+
+      assert {:ok, reg_plain, %Service{type: ^base_type, subtypes: []}} =
+               Zeroconf.register_service(zc,
+                 name: svc_plain,
+                 type: base_type,
+                 port: 41_245,
+                 domain: "local"
+               )
+
+      assert {:ok, reg_other, %Service{type: ^base_type, subtypes: ["_other"]}} =
+               Zeroconf.register_service(zc,
+                 name: svc_other,
+                 type: base_type,
+                 port: 41_246,
+                 subtypes: ["_other"],
+                 domain: "local"
+               )
+
+      # 1. Lazy stream mode with portable subtype: "_admin" finds Service A and excludes B & C.
+      stream_events =
+        zc
+        |> Zeroconf.browse_services(base_type,
+          subtype: "_admin",
+          domain: "local",
+          timeout: 1_200
+        )
+        |> Enum.to_list()
+
+      added_instances =
+        for {:service_added, %Instance{} = inst} <- stream_events, do: inst
+
+      assert Enum.any?(added_instances, fn inst ->
+               inst.name == svc_admin and inst.type == base_type and inst.domain == "local"
+             end)
+
+      refute Enum.any?(added_instances, &(&1.name == svc_plain))
+      refute Enum.any?(added_instances, &(&1.name == svc_other))
+      assert Enum.all?(added_instances, &(&1.type == base_type))
+
+      # 2. into: self() mode with portable subtype: "_admin" finds Service A, resolves it,
+      #    observes removal on deregistration, and cancels cleanly.
+      assert {:ok, browse_ref} =
+               Zeroconf.browse_services(zc, base_type,
+                 subtype: "_admin",
+                 domain: "local",
+                 into: self()
+               )
+
+      instance =
+        await_event!(browse_ref, fn
+          {:service_added, %Instance{name: ^svc_admin, type: ^base_type, domain: "local"} = inst} ->
+            {:match, inst}
+
+          {:service_added, %Instance{name: ^svc_plain}} ->
+            flunk("subtype browse unexpectedly matched service without subtype")
+
+          {:service_added, %Instance{name: ^svc_other}} ->
+            flunk("subtype browse unexpectedly matched service with different subtype")
+
+          _other ->
+            :continue
+        end)
+
+      assert instance.type == base_type
+
+      # Give mDNSResponder a brief window to confirm no stray events arrive for B or C.
+      refute_receive {^browse_ref, {:service_added, %Instance{name: ^svc_plain}}}, 250
+      refute_receive {^browse_ref, {:service_added, %Instance{name: ^svc_other}}}, 0
+
+      assert {:ok, %Service{} = resolved} =
+               Zeroconf.resolve_service(zc, instance, timeout: @event_timeout)
+
+      assert resolved.name == svc_admin
+      assert resolved.type == base_type
+      assert resolved.domain == "local"
+      assert resolved.port == 41_244
+      assert resolved.txt == admin_txt
+      assert is_binary(resolved.host) and String.ends_with?(resolved.host, ".local")
+
+      assert :ok = Zeroconf.cancel(zc, reg_admin)
+
+      assert :removed ==
+               await_event!(browse_ref, fn
+                 {:service_removed, %Instance{name: ^svc_admin, type: ^base_type}} ->
+                   {:match, :removed}
+
+                 _other ->
+                   :continue
+               end)
+
+      assert :ok = Zeroconf.cancel(zc, browse_ref)
+      assert {:error, :not_found} = Zeroconf.cancel(zc, browse_ref)
+      assert :ok = Zeroconf.cancel(zc, reg_plain)
+      assert :ok = Zeroconf.cancel(zc, reg_other)
+
       assert :sys.get_state(zc).backend_state.handles == %{}
       assert :sys.get_state(bonjour_server).mux.operations == %{}
       assert :sys.get_state(bonjour_server).watchers == %{}
