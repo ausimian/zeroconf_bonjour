@@ -459,7 +459,7 @@ defmodule Zeroconf.Bonjour.IntegrationTest do
       owner =
         spawn_link(fn ->
           receive do
-            {:zeroconf, ref, event} -> send(parent, {:owner_event, ref, event})
+            {ref, event} when is_reference(ref) -> send(parent, {:owner_event, ref, event})
           end
 
           receive do: (:stop -> :ok)
@@ -515,14 +515,14 @@ defmodule Zeroconf.Bonjour.IntegrationTest do
     remaining = max(deadline - System.monotonic_time(:millisecond), 0)
 
     receive do
-      {:zeroconf, ^ref, event} ->
+      {^ref, event} ->
         case matcher.(event) do
           {:match, value} -> value
           :continue -> do_await_event!(ref, matcher, deadline)
         end
     after
       remaining ->
-        flunk("Timed out waiting for matching {:zeroconf, #{inspect(ref)}, ...} event")
+        flunk("Timed out waiting for matching {#{inspect(ref)}, ...} event")
     end
   end
 end
